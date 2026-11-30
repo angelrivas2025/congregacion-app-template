@@ -1,11 +1,14 @@
-﻿import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:araucaria_sur/core/l10n/translation_service.dart';
 import 'package:araucaria_sur/core/services/groq_reporte_service.dart';
+import 'package:araucaria_sur/core/services/registro_s13_territorio_service.dart';
+import 'package:araucaria_sur/core/services/ciclo_colectivo_territorio_service.dart';
 import 'package:araucaria_sur/core/utils/campanas_utils.dart';
+import 'package:araucaria_sur/core/utils/progreso_territorios.dart';
 import 'package:araucaria_sur/features/home/presentation/pages/admin/seccion_progreso_territorios.dart';
 
 class EstadisticasTab extends StatefulWidget {
@@ -52,7 +55,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     ),
     'invitación asamblea regional': (
       total: 187,
-      completadas: null,
+      completadas: 47,
       mesInicio: '2026-09',
     ),
   };
@@ -67,12 +70,60 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
   List<String> _getMesesPeriodo() {
     // Si hay un mes específico seleccionado, el período es solo ese mes.
     if (_mesSeleccionado != null) return [_mesSeleccionado!];
+    if (_mesesSeleccionados == 12) return _mesesAnioTeocratico();
+    return _mesesUltimos(_mesesSeleccionados);
+  }
+
+  /// Año teocrático (septiembre–agosto) para el informe ANUAL.
+  ///  - De octubre a agosto: el año en curso, de septiembre hasta el mes actual.
+  ///  - En septiembre (empieza el año nuevo): el año que acaba de cerrar,
+  ///    septiembre–agosto completo, que es cuando se presenta el anual.
+  /// Nunca antes del primer mes con estadísticas.
+  List<String> _mesesAnioTeocratico() {
     final ahora = DateTime.now();
+    final inicioSistema = DateTime(_mesInicioAnio, _mesInicioMes, 1);
+    final int anioInicio;
+    final DateTime hasta;
+    if (ahora.month == 9) {
+      anioInicio = ahora.year - 1;
+      hasta = DateTime(ahora.year, 8, 1);
+    } else {
+      anioInicio = ahora.month > 9 ? ahora.year : ahora.year - 1;
+      hasta = DateTime(ahora.year, ahora.month, 1);
+    }
     final meses = <String>[];
-    for (int i = _mesesSeleccionados - 1; i >= 0; i--) {
+    var d = DateTime(anioInicio, 9, 1);
+    while (!d.isAfter(hasta)) {
+      if (!d.isBefore(inicioSistema)) meses.add(_claveMes(d));
+      d = DateTime(d.year, d.month + 1, 1);
+    }
+    if (meses.isEmpty) meses.add(_claveMes(DateTime(ahora.year, ahora.month, 1)));
+    return meses;
+  }
+
+  /// Aviso de septiembre: el año teocrático acaba de cerrar.
+  bool _avisoAnualOculto = false;
+  bool get _hayAvisoAnual {
+    final ahora = DateTime.now();
+    return !_avisoAnualOculto &&
+        ahora.month == 9 &&
+        ahora.year > _mesInicioAnio;
+  }
+
+  /// Los últimos [cantidad] meses contando hacia atrás desde el mes actual
+  /// (incluido). Nunca antes del primer mes con estadísticas: si se piden más
+  /// meses de los que existen, se devuelven solo los que hay (p. ej. en
+  /// diciembre de 2026, 6 meses → Sep–Dic).
+  List<String> _mesesUltimos(int cantidad) {
+    final ahora = DateTime.now();
+    final inicio = DateTime(_mesInicioAnio, _mesInicioMes, 1);
+    final meses = <String>[];
+    for (int i = cantidad - 1; i >= 0; i--) {
       final fecha = DateTime(ahora.year, ahora.month - i, 1);
+      if (fecha.isBefore(inicio)) continue;
       meses.add('${fecha.year}-${fecha.month.toString().padLeft(2, '0')}');
     }
+    if (meses.isEmpty) meses.add(_claveMes(DateTime(ahora.year, ahora.month, 1)));
     return meses;
   }
 
@@ -145,9 +196,11 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
       case 6:
         return context.t('stat_last_6_months');
       case 12:
-        return context.t('stat_last_year');
+        final anual = _mesesAnioTeocratico();
+        final anio = int.parse(anual.first.substring(0, 4));
+        return 'Año teocrático $anio-${anio + 1}';
       default:
-        return '';
+        return '$_mesesSeleccionados meses';
     }
   }
 
@@ -159,6 +212,321 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     if (datos.meses.isEmpty) return '';
     if (datos.meses.length == 1) return _nombreMes(datos.meses.first);
     return '${_nombreMes(datos.meses.first)} - ${_nombreMes(datos.meses.last)}';
+  }
+
+  String _fechaS13(DateTime? fecha, {bool aproximada = false}) {
+    if (fecha == null) return '/';
+    final texto =
+        '${fecha.day.toString().padLeft(2, '0')}/${fecha.month.toString().padLeft(2, '0')}/${fecha.year}';
+    return texto;
+  }
+
+  String _estadoCicloColectivoTexto(
+    BuildContext context,
+    String estado,
+  ) {
+    switch (estado) {
+      case 'completado':
+        return context.t('stat_cycle_state_closed');
+      case 'cerrando':
+        return context.t('stat_cycle_state_resetting');
+      case 'en_curso':
+        return context.t('stat_cycle_state_open');
+      default:
+        return '/';
+    }
+  }
+
+  DateTime? _leerFechaEstadistica(dynamic valor) {
+    if (valor is Timestamp) return valor.toDate();
+    if (valor is DateTime) return valor;
+    return null;
+  }
+
+  String _tiempoCicloS13(
+    CicloS13Territorio ciclo, {
+    bool aproximado = false,
+  }) {
+    final inicio = ciclo.inicio;
+    final fin = ciclo.cierre ?? (ciclo.enCurso ? DateTime.now() : null);
+    if (fin == null || fin.isBefore(inicio)) return '/';
+    final dias = fin.difference(inicio).inDays;
+    final marca = '';
+    return ciclo.enCurso
+        ? '${context.t('stat_s13_in_progress')} · ${context.t('stat_s13_days', args: [
+                '$dias'
+              ])}$marca'
+        : '${context.t('stat_s13_days', args: ['$dias'])}$marca';
+  }
+
+  bool _esperaReinicioColectivo(
+    CicloS13Territorio ciclo,
+    EstadoCicloColectivo estado,
+  ) {
+    final inicioColectivo = estado.inicio;
+    return ciclo.cierre != null &&
+        estado.estado == 'en_curso' &&
+        inicioColectivo != null &&
+        !ciclo.inicio.isBefore(inicioColectivo);
+  }
+
+  /// Filas de la tabla de frecuencia (formulario S-13): por territorio, su
+  /// último ciclo completado. Parte de los ciclos fijos y, cuando un
+  /// territorio completa un ciclo nuevo, el ciclo real lo sustituye.
+  List<_CicloS13Informe> _frecuenciaFilasDe(_DatosEstadisticas datos) {
+    final territoriosCampo = datos.porTerritorio.entries
+        .where((entry) => !entry.value.esComercial)
+        .toList();
+      // Frecuencia de trabajo: por territorio, su último ciclo COMPLETADO.
+      // Cuando un ciclo actual se completa pasa aquí y sustituye al anterior.
+      final ciclosCampo = <_CicloS13Informe>[];
+      for (final entry in territoriosCampo) {
+        final cerrados = <CicloS13Territorio>[
+          ...entry.value.ciclosS13.where((c) => c.cierre != null && !c.enCurso),
+        ];
+        final t = entry.value.cicloTrabajo;
+        if (t.inicio != null &&
+            t.cierre != null &&
+            !t.enCurso &&
+            !cerrados.any(
+                (c) => c.inicio == t.inicio && c.cierre == t.cierre)) {
+          cerrados.add(CicloS13Territorio(
+            inicio: t.inicio!,
+            cierre: t.cierre,
+            enCurso: false,
+          ));
+        }
+        if (cerrados.isEmpty) {
+          ciclosCampo.add(_CicloS13Informe(entry.key, null));
+          continue;
+        }
+        cerrados.sort((x, y) => x.cierre!.compareTo(y.cierre!));
+        final ultimo = cerrados.last;
+        ciclosCampo.add(_CicloS13Informe(
+          entry.key,
+          ultimo,
+          esperaColectiva:
+              _esperaReinicioColectivo(ultimo, datos.estadoCicloColectivo),
+        ));
+      }
+      // Filas de la tabla de frecuencia. Por defecto se usan los ciclos fijos
+      // (_frecuenciaHistorica). Cuando un territorio completa un ciclo nuevo
+      // (cierre posterior al fijo), ese ciclo real sustituye a su fila fija;
+      // al reemplazarlos todos queda 100% dinámico.
+      String claveTerritorio(String n) => n.trim().toUpperCase();
+      final cerradoReal = <String, _CicloS13Informe>{
+        for (final c in ciclosCampo)
+          if (c.ciclo?.cierre != null) claveTerritorio(c.territorio): c,
+      };
+      final frecuenciaFilas = <_CicloS13Informe>[];
+      final yaEnTabla = <String>{};
+      for (final h in _frecuenciaHistorica) {
+        final clave = claveTerritorio(h.$1);
+        yaEnTabla.add(clave);
+        final real = cerradoReal[clave];
+        if (real != null && real.ciclo!.cierre!.isAfter(h.$3)) {
+          frecuenciaFilas.add(_CicloS13Informe(
+            h.$1,
+            real.ciclo,
+            esperaColectiva: real.esperaColectiva,
+          ));
+        } else {
+          frecuenciaFilas.add(_CicloS13Informe(
+            h.$1,
+            CicloS13Territorio(inicio: h.$2, cierre: h.$3, enCurso: false),
+          ));
+        }
+      }
+      // Territorios que no están en la lista fija: solo con ciclo real.
+      for (final entry in cerradoReal.entries) {
+        if (!yaEnTabla.contains(entry.key)) frecuenciaFilas.add(entry.value);
+      }
+    return frecuenciaFilas;
+  }
+
+  /// Inicio de un cierre colectivo: el guardado o, si falta, el del primer
+  /// ciclo registrado de los territorios.
+  DateTime? _inicioCicloColectivo(
+    _DatosEstadisticas datos,
+    CicloColectivoTerritorio ciclo,
+  ) {
+    DateTime? inicio = ciclo.inicio;
+    if (inicio != null) return inicio;
+    for (final t in datos.porTerritorio.values) {
+      if (t.esComercial) continue;
+      for (final c in t.ciclosS13) {
+        if (inicio == null || c.inicio.isBefore(inicio)) inicio = c.inicio;
+      }
+    }
+    for (final h in _frecuenciaHistorica) {
+      if (inicio == null || h.$2.isBefore(inicio)) inicio = h.$2;
+    }
+    return inicio;
+  }
+
+  /// Datos de territorios y tiempos de trabajo para el resumen de la IA.
+  /// Las cifras (días, promedios) se calculan aquí para que la IA no tenga que
+  /// hacer cuentas.
+  Map<String, dynamic> _resumenTerritoriosParaIA(_DatosEstadisticas datos) {
+    final ahora = DateTime.now();
+    final frecuencia = {
+      for (final f in _frecuenciaFilasDe(datos))
+        f.territorio.trim().toUpperCase(): f,
+    };
+    final duraciones = <int>[];
+    final territorios = <Map<String, dynamic>>[];
+    for (final e in datos.porTerritorio.entries.where((e) => !e.value.esComercial)) {
+      final d = e.value;
+      final ciclo = _cicloActualDe(d, datos.estadoCicloColectivo);
+      final cerrado = frecuencia[e.key.trim().toUpperCase()]?.ciclo;
+      Map<String, dynamic>? ultimo;
+      if (cerrado != null && cerrado.cierre != null) {
+        final dias = cerrado.cierre!.difference(cerrado.inicio).inDays;
+        duraciones.add(dias);
+        ultimo = {
+          'inicio': _fechaS13(cerrado.inicio),
+          'cierre': _fechaS13(cerrado.cierre),
+          'dias': dias,
+        };
+      }
+      final String estado = ciclo.completo
+          ? 'completado'
+          : (ciclo.iniciado ? 'en curso' : 'sin iniciar');
+      int? diasEnCurso;
+      if (estado == 'en curso' && ciclo.inicio != null) {
+        final dias = ahora.difference(ciclo.inicio!).inDays;
+        diasEnCurso = dias < 0 ? 0 : dias;
+      }
+      territorios.add({
+        'territorio': e.key,
+        'direcciones': d.totalDirecciones,
+        'completadas': d.completadas,
+        'pendientes': d.pendientes,
+        'ciclo_actual': {
+          'estado': estado,
+          if (ciclo.inicio != null) 'inicio': _fechaS13(ciclo.inicio),
+          if (ciclo.cierre != null) 'cierre': _fechaS13(ciclo.cierre),
+          if (diasEnCurso != null) 'dias_en_curso': diasEnCurso,
+        },
+        if (ultimo != null) 'ultimo_ciclo_cerrado': ultimo,
+      });
+    }
+    final salida = <String, dynamic>{'territorios_campo': territorios};
+    if (duraciones.isNotEmpty) {
+      var suma = 0, minimo = duraciones.first, maximo = duraciones.first;
+      for (final x in duraciones) {
+        suma += x;
+        if (x < minimo) minimo = x;
+        if (x > maximo) maximo = x;
+      }
+      salida['frecuencia_trabajo'] = {
+        'ciclos_cerrados': duraciones.length,
+        'promedio_dias': (suma / duraciones.length).round(),
+        'minimo_dias': minimo,
+        'maximo_dias': maximo,
+      };
+    }
+    final colectivo = _ultimoCierreColectivo(datos);
+    if (colectivo != null) {
+      final inicio = _inicioCicloColectivo(datos, colectivo);
+      salida['ultimo_cierre_colectivo'] = {
+        'inicio': _fechaS13(inicio),
+        'cierre': _fechaS13(colectivo.cierre),
+        if (inicio != null && colectivo.cierre != null)
+          'dias': colectivo.cierre!.difference(inicio).inDays,
+        'completadas': colectivo.completadas,
+        'total_direcciones': colectivo.totalDirecciones,
+      };
+    }
+    return salida;
+  }
+
+  /// Frecuencia de trabajo (formulario S-13): ciclos ya terminados sep–nov
+  /// 2026 (territorio, inicio, cierre). Son datos FIJOS de partida: cuando un
+  /// territorio completa un ciclo nuevo, el ciclo real del servicio
+  /// sustituye su fila automáticamente. Cuando todos estén sustituidos esta
+  /// lista se puede borrar.
+  static final List<(String, DateTime, DateTime)> _frecuenciaHistorica = [
+    ('CACHOEIRA', DateTime(2026, 9, 7), DateTime(2026, 10, 27)),
+    ('CAMPINA DA BARRA', DateTime(2026, 9, 12), DateTime(2026, 11, 1)),
+    ('CENTRO', DateTime(2026, 9, 19), DateTime(2026, 10, 29)),
+    ('COSTEIRA', DateTime(2026, 9, 5), DateTime(2026, 11, 14)),
+    ('IGUAÇU', DateTime(2026, 9, 5), DateTime(2026, 10, 25)),
+    ('TINDIQUERA', DateTime(2026, 9, 7), DateTime(2026, 10, 17)),
+  ];
+
+  /// Ciclo ACTUAL de un territorio de campo, calculado con datos reales:
+  ///  - sin iniciar: ninguna dirección hecha todavía → sin fechas.
+  ///  - en curso: ya se trabajó al menos una dirección; el inicio sale del
+  ///    ciclo abierto registrado (o, si no hay, del último reinicio colectivo).
+  ///  - completo: todas las direcciones hechas → trae el cierre; al llegar
+  ///    aquí pasa a la tabla de frecuencia y sustituye al ciclo anterior.
+  _CicloActualTerritorio _cicloActualDe(
+    _DatosTerritorio d,
+    EstadoCicloColectivo estado,
+  ) {
+    final reinicio = estado.reiniciado ? estado.cierre : null;
+    final t = d.cicloTrabajo;
+    final completo =
+        d.totalDirecciones > 0 && d.completadas >= d.totalDirecciones;
+    final iniciado = completo || d.completadas > 0;
+    if (!iniciado) {
+      return const _CicloActualTerritorio(
+          inicio: null, cierre: null, completo: false, iniciado: false);
+    }
+
+    CicloS13Territorio? abierto;
+    for (final c in d.ciclosS13) {
+      if (c.enCurso && (abierto == null || c.inicio.isAfter(abierto.inicio))) {
+        abierto = c;
+      }
+    }
+    // Orden de confianza del inicio: ciclo abierto registrado, inicio
+    // verificado del servicio, primera fecha de predicación de las direcciones
+    // completadas, inicio aproximado por tarjetas y, por último, el último
+    // reinicio colectivo.
+    DateTime? inicio = abierto?.inicio;
+    if (inicio == null && t.enCurso && t.inicioVerificado) inicio = t.inicio;
+    inicio ??= d.primeraPredicacion;
+    if (inicio == null && t.enCurso) inicio = t.inicio;
+    inicio ??= completo ? t.inicio : reinicio;
+
+    return _CicloActualTerritorio(
+      inicio: inicio,
+      cierre: completo ? t.cierre : null,
+      completo: completo,
+      iniciado: true,
+    );
+  }
+
+  /// Línea de un cierre colectivo: «05/09/2026 - 14/11/2026 · Reinicio
+  /// completado · 182/182». Si el ciclo no trae fecha de inicio, se usa la del
+  /// primer ciclo de territorio registrado (el colectivo arranca con él).
+  String _lineaCicloColectivo(
+    _DatosEstadisticas datos,
+    CicloColectivoTerritorio ciclo,
+  ) {
+    final inicio = _inicioCicloColectivo(datos, ciclo);
+    final total = ciclo.totalDirecciones > 0
+        ? ' · ${ciclo.completadas}/${ciclo.totalDirecciones}'
+        : '';
+    return '${_fechaS13(inicio)} - ${_fechaS13(ciclo.cierre)} · '
+        '${_estadoCicloColectivoTexto(context, ciclo.estado)}$total';
+  }
+
+  /// Cierres colectivos del período: solo los ya cerrados (el ciclo colectivo
+  /// que sigue en curso no es un cierre y no se lista).
+  List<CicloColectivoTerritorio> _cierresColectivos(_DatosEstadisticas datos) =>
+      datos.ciclosColectivosPeriodo.where((c) => c.cierre != null).toList();
+
+  /// Último cierre colectivo completado del período (o null).
+  CicloColectivoTerritorio? _ultimoCierreColectivo(_DatosEstadisticas datos) {
+    CicloColectivoTerritorio? ultimo;
+    for (final c in datos.ciclosColectivosPeriodo) {
+      if (c.estado != 'completado' || c.cierre == null) continue;
+      if (ultimo == null || c.cierre!.isAfter(ultimo.cierre!)) ultimo = c;
+    }
+    return ultimo;
   }
 
   // ─────────────────────────────────────────────────────────
@@ -202,7 +570,19 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                   const SizedBox(width: 8),
                   _periodoBtn(context.t('stat_period_quarterly'), 3),
                   const SizedBox(width: 8),
-                  _periodoBtn(context.t('stat_period_semiannual'), 6),
+                  _periodoBtn(
+                    _mesesSeleccionados >= 4 &&
+                            _mesesSeleccionados < 6 &&
+                            _mesSeleccionado == null
+                        ? '${context.t('stat_period_semiannual')} ($_mesesSeleccionados)'
+                        : context.t('stat_period_semiannual'),
+                    6,
+                    onTap: _abrirSelectorSemestre,
+                    mostrarFlecha: true,
+                    activo: _mesSeleccionado == null &&
+                        _mesesSeleccionados >= 4 &&
+                        _mesesSeleccionados <= 6,
+                  ),
                   const SizedBox(width: 8),
                   _periodoBtn(context.t('stat_period_annual'), 12),
                 ],
@@ -224,8 +604,9 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     int meses, {
     VoidCallback? onTap,
     bool mostrarFlecha = false,
+    bool? activo,
   }) {
-    final activo = _mesesSeleccionados == meses;
+    final esActivo = activo ?? _mesesSeleccionados == meses;
     return Expanded(
       child: GestureDetector(
         onTap: onTap ??
@@ -236,7 +617,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         child: Container(
           padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
           decoration: BoxDecoration(
-            color: activo ? _morado : Colors.grey.shade100,
+            color: esActivo ? _morado : Colors.grey.shade100,
             borderRadius: BorderRadius.circular(20),
           ),
           child: Row(
@@ -251,7 +632,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
-                    color: activo ? Colors.white : Colors.grey,
+                    color: esActivo ? Colors.white : Colors.grey,
                   ),
                 ),
               ),
@@ -259,13 +640,122 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                 Icon(
                   Icons.arrow_drop_down,
                   size: 16,
-                  color: activo ? Colors.white : Colors.grey,
+                  color: esActivo ? Colors.white : Colors.grey,
                 ),
             ],
           ),
         ),
       ),
     );
+  }
+
+  Widget _buildAvisoAnual() {
+    final anio = DateTime.now().year;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: _morado.withOpacity(0.08),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: _morado.withOpacity(0.35)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.assessment_outlined, color: _morado),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'El informe anual está listo',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    color: _morado,
+                    fontSize: 14,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Año teocrático ${anio - 1}-$anio · septiembre a agosto',
+                  style: const TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: () => setState(() {
+              _mesesSeleccionados = 12;
+              _mesSeleccionado = null;
+              _avisoAnualOculto = true;
+            }),
+            child: const Text('Ver informe'),
+          ),
+          IconButton(
+            icon: const Icon(Icons.close, size: 18),
+            onPressed: () => setState(() => _avisoAnualOculto = true),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Semestral: elegir cuántos meses (4 a 6) se cuentan hacia atrás desde el
+  /// mes actual. Permite presentar un semestre incompleto (p. ej. 4 meses en
+  /// diciembre) o uno completo (6 meses) sin fijar fechas.
+  Future<void> _abrirSelectorSemestre() async {
+    final sel = await showModalBottomSheet<int>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        // Solo opciones realmente distintas: con el tope de septiembre de
+        // 2026, pedir 6 meses en diciembre da lo mismo que pedir 4.
+        var opciones = [6, 5, 4]
+            .where((n) => _mesesUltimos(n).length == n)
+            .toList();
+        if (opciones.isEmpty) opciones = [6];
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Text(
+                  'Meses del informe semestral',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                    color: _morado,
+                  ),
+                ),
+              ),
+              for (final n in opciones)
+                ListTile(
+                  leading: const Icon(Icons.date_range),
+                  title: Text('${_mesesUltimos(n).length} meses'),
+                  subtitle: Text(() {
+                    final lista = _mesesUltimos(n);
+                    return lista.length == 1
+                        ? _nombreMes(lista.first)
+                        : '${_nombreMes(lista.first)} - ${_nombreMes(lista.last)}';
+                  }()),
+                  selected:
+                      _mesSeleccionado == null && _mesesSeleccionados == n,
+                  onTap: () => Navigator.pop(ctx, n),
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+      },
+    );
+    if (sel == null) return;
+    setState(() {
+      _mesesSeleccionados = sel;
+      _mesSeleccionado = null;
+    });
   }
 
   Future<void> _abrirSelectorMes() async {
@@ -368,9 +858,13 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // ── Aviso: informe anual listo (septiembre) ──
+              if (_hayAvisoAnual) ...[
+                _buildAvisoAnual(),
+                const SizedBox(height: 12),
+              ],
               // ── Resumen global ───────────────────────────
-              _seccionTitulo(
-                  context.t('stat_section_global_summary'),
+              _seccionTitulo(context.t('stat_section_global_summary'),
                   _labelPeriodoDatos(datos)),
               const SizedBox(height: 12),
               _buildResumenGlobal(datos),
@@ -435,12 +929,70 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     // Todas las direcciones globales
     final dirsSnap = await db.collection('direcciones_globales').get();
     final dirs = dirsSnap.docs;
+    final territoriosMap = <String, Map<String, dynamic>>{};
+    final direccionesMap = <String, Map<String, dynamic>>{
+      for (final direccion in dirs) direccion.id: direccion.data(),
+    };
 
     // Removidas
     final removidasSnap = await db.collection('direcciones_removidas').get();
 
     // Territorios
     final terSnap = await db.collection('territorios').get();
+    final territorioIdPorNombre = <String, String>{};
+    for (final territorio in terSnap.docs) {
+      final territorioData = territorio.data();
+      territoriosMap[territorio.id] = territorioData;
+      final idNormalizado = territorio.id.trim().toUpperCase();
+      final nombreNormalizado =
+          (territorioData['nombre'] ?? '').toString().trim().toUpperCase();
+      territorioIdPorNombre[idNormalizado] = territorio.id;
+      if (nombreNormalizado.isNotEmpty) {
+        territorioIdPorNombre[nombreNormalizado] = territorio.id;
+      }
+    }
+    final progresoCampo = ProgresoTerritorios.calcular(
+      territorios: territoriosMap,
+      direcciones: direccionesMap,
+      comercial: false,
+    );
+    final progresoComercial = ProgresoTerritorios.calcular(
+      territorios: territoriosMap,
+      direcciones: direccionesMap,
+      comercial: true,
+    );
+    final idsCampo = ProgresoTerritorios.idsDireccionesActivas(
+      territorios: territoriosMap,
+      direcciones: direccionesMap,
+      comercial: false,
+    );
+    final desdePeriodo = DateTime(
+      int.parse(meses.first.substring(0, 4)),
+      int.parse(meses.first.substring(5, 7)),
+    );
+    final ultimoMes = meses.last.split('-');
+    final hastaPeriodo = DateTime(
+      int.parse(ultimoMes[0]),
+      int.parse(ultimoMes[1]) + 1,
+    ).subtract(const Duration(microseconds: 1));
+    EstadoCicloColectivo estadoCicloColectivo;
+    List<CicloColectivoTerritorio> ciclosColectivosPeriodo = [];
+    try {
+      estadoCicloColectivo =
+          await CicloColectivoTerritorioService.cargarEstado();
+      ciclosColectivosPeriodo =
+          await CicloColectivoTerritorioService.cargarCiclosDelPeriodo(
+        desde: desdePeriodo,
+        hasta: hastaPeriodo,
+      );
+    } on FirebaseException catch (error) {
+      debugPrint('No se pudo cargar el estado colectivo de campo: $error');
+      estadoCicloColectivo = const EstadoCicloColectivo(
+        estado: 'sin_registro',
+        inicio: null,
+        cierre: null,
+      );
+    }
 
     // Rango extendido de movimiento: desde el primer mes del período
     // seleccionado hasta el mes actual. Para un mes cerrado (p. ej. octubre
@@ -466,9 +1018,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         (mes) => db.collection('estadisticas').doc('removidas_$mes').get());
     final statsSnaps = await Future.wait(statsFutures);
 
-    // Totales globales: el total considera TODO el directorio global.
-    // Sólo se descartan las removidas, que viven en direcciones_removidas
-    // y ya no pertenecen al directorio.
+    // Inventario y movimientos describen todo el directorio; el progreso de
+    // campo se calcula aparte con `progresoCampo`, sin incluir comercial.
     final totalActivas = dirs.where((d) {
       final data = (d.data() as Map<String, dynamic>?) ?? {};
       return data['estado'] != 'removida';
@@ -480,7 +1031,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     // y cualquier salida sin registro mensual (p. ej. la limpieza de
     // noviembre de 2026) la dejaba inflada: el período mostraba crecimiento
     // negativo aunque el mes hubiera sumado direcciones.
-    final pisoDoc = await db.collection('configuracion').doc('estadisticas').get();
+    final pisoDoc =
+        await db.collection('configuracion').doc('estadisticas').get();
     final pisoData = pisoDoc.data() ?? {};
 
     final totalRemovidas = removidasSnap.docs.length;
@@ -490,7 +1042,9 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     for (final mes in meses) {
       predicadasPorMes[mes] = dirs.where((d) {
         final data = (d.data() as Map<String, dynamic>?) ?? {};
-        return data['predicado'] == true && data['mes_predicacion'] == mes;
+        return idsCampo.contains(d.id) &&
+            ProgresoTerritorios.estaCompletada(data) &&
+            data['mes_predicacion'] == mes;
       }).length;
     }
 
@@ -506,8 +1060,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         if (ts == null) return false;
         final fecha = ts.toDate();
         if (data['restaurada_en'] != null) return false;
-        return '${fecha.year}-${fecha.month.toString().padLeft(2, '0')}' ==
-            mes;
+        return '${fecha.year}-${fecha.month.toString().padLeft(2, '0')}' == mes;
       }).length;
     }
 
@@ -544,8 +1097,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         final ts = data['removida_en'] as Timestamp?;
         if (ts == null) return false;
         final fecha = ts.toDate();
-        return '${fecha.year}-${fecha.month.toString().padLeft(2, '0')}' ==
-            mes;
+        return '${fecha.year}-${fecha.month.toString().padLeft(2, '0')}' == mes;
       }).length;
     }
 
@@ -555,7 +1107,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     for (final snap in statsSnaps) {
       if (snap.exists) {
         final data = snap.data() ?? {};
-        final mes = data['mes']?.toString() ?? snap.id.replaceAll('removidas_', '');
+        final mes =
+            data['mes']?.toString() ?? snap.id.replaceAll('removidas_', '');
         restauradasPorMes[mes] = ((data['restauradas'] ?? 0) as num).toInt();
         eliminadasPorMes[mes] =
             ((data['eliminadas_permanente'] ?? 0) as num).toInt();
@@ -598,39 +1151,34 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     int nuevasMovTotal = 0;
     int removidasMovTotal = 0;
     int restauradasMovTotal = 0;
+    int eliminadasMovTotal = 0;
     for (final mes in mesesMovimiento) {
       nuevasMovTotal += nuevasPorMes[mes] ?? 0;
       removidasMovTotal += removidasPorMes[mes] ?? 0;
       restauradasMovTotal += restauradasPorMes[mes] ?? 0;
+      eliminadasMovTotal += eliminadasPorMes[mes] ?? 0;
     }
+    // Bajas = removidas + eliminadas. Una dirección eliminada de forma
+    // definitiva ya salió del inventario cuando se removió; al borrarla de la
+    // lista de removidas deja de contarse ahí y, si no se sumara como baja, el
+    // total quedaría inflado en esa cantidad.
     final int pisoDerivado = (totalActivas -
             nuevasMovTotal -
             restauradasMovTotal +
-            removidasMovTotal)
+            removidasMovTotal +
+            eliminadasMovTotal)
         .clamp(0, totalActivas);
 
     // Ajuste manual del auditor (lápiz en la tarjeta de crecimiento). Se
     // guarda por mes de INICIO del período para no pisar otros períodos.
-    final int pisoInicial = (pisoData['piso_manual_${meses.first}'] as num?)
-            ?.toInt() ??
-        pisoDerivado;
+    final int pisoInicial =
+        (pisoData['piso_manual_${meses.first}'] as num?)?.toInt() ??
+            pisoDerivado;
     final int cierrePeriodo = pisoInicial +
         nuevasPeriodoTotal +
         restauradasPeriodoTotal -
-        removidasPeriodoTotal;
-
-    // Cobertura: las direcciones completadas son un estado ACUMULADO del
-    // directorio, no un movimiento del mes. Se cuentan las predicadas que
-    // seguían en el directorio al cierre (sin mes de predicación = se
-    // completaron en la carga inicial).
-    final int completadasCierre = dirs.where((d) {
-      final data = (d.data() as Map<String, dynamic>?) ?? {};
-      if (data['estado'] == 'removida' || data['predicado'] != true) {
-        return false;
-      }
-      final mes = data['mes_predicacion']?.toString();
-      return mes == null || mes.compareTo(meses.last) <= 0;
-    }).length.clamp(0, cierrePeriodo).toInt();
+        removidasPeriodoTotal -
+        eliminadasPeriodoTotal;
 
     // Por territorio
     final Map<String, _DatosTerritorio> porTerritorio = {};
@@ -638,22 +1186,25 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
       final terData = (ter.data() as Map<String, dynamic>?) ?? {};
       // Los territorios BASE solo almacenan direcciones en el directorio
       // global; no se cuentan en las estadísticas.
-      if (terData['tipo'] == 'base') continue;
+      final tipoTerritorio = terData['tipo']?.toString();
+      if (ProgresoTerritorios.esTerritorioBase(tipoTerritorio)) continue;
+      final esComercial =
+          ProgresoTerritorios.esTerritorioComercial(tipoTerritorio);
       final terNombre = terData['nombre']?.toString() ?? ter.id;
 
       final dirsTer = dirs.where((d) {
         final data = (d.data() as Map<String, dynamic>?) ?? {};
-        return data['territorio_id'] == ter.id ||
-            data['barrio'] == ter.id ||
-            data['barrio'] == terNombre ||
-            data['territorio_nombre'] == terNombre;
+        return ProgresoTerritorios.resolverTerritorioId(
+                data, territorioIdPorNombre) ==
+            ter.id;
       }).toList();
 
-      // Completadas acumuladas: mismo criterio que el total global, para que
-      // la suma de los territorios cierre con la cobertura del informe.
+      // Cada territorio se calcula por separado; comercial no se mezcla con
+      // las métricas globales de campo.
       final completadasTer = dirsTer.where((d) {
         final data = (d.data() as Map<String, dynamic>?) ?? {};
-        if (data['estado'] == 'removida' || data['predicado'] != true) {
+        if (!ProgresoTerritorios.esDireccionActiva(data) ||
+            !ProgresoTerritorios.estaCompletada(data)) {
           return false;
         }
         final mes = data['mes_predicacion']?.toString();
@@ -678,23 +1229,112 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         return td['completada'] == true;
       }).length;
 
+      final direccionesActivas = dirsTer.where((d) {
+        final data = (d.data() as Map<String, dynamic>?) ?? {};
+        return ProgresoTerritorios.esDireccionActiva(data);
+      }).toList();
+      final predicadasActuales = direccionesActivas.where((d) {
+        final data = (d.data() as Map<String, dynamic>?) ?? {};
+        return ProgresoTerritorios.estaCompletada(data);
+      }).toList();
+      final territorioCompletoAhora = direccionesActivas.isNotEmpty &&
+          predicadasActuales.length == direccionesActivas.length;
+      final fechasPredicacion = predicadasActuales.map((d) {
+        final data = (d.data() as Map<String, dynamic>?) ?? {};
+        return _leerFechaEstadistica(data['fecha_predicacion']);
+      }).toList();
+      final cierreExacto = territorioCompletoAhora &&
+              fechasPredicacion.every((fecha) => fecha != null)
+          ? fechasPredicacion
+              .whereType<DateTime>()
+              .reduce((a, b) => a.isAfter(b) ? a : b)
+          : null;
+      // Respaldo del inicio del ciclo: la fecha de predicación más antigua
+      // de las direcciones completadas (cada dirección completada guarda
+      // `fecha_predicacion` y `mes_predicacion`).
+      final fechasConocidas = fechasPredicacion.whereType<DateTime>().toList()
+        ..sort();
+      final primeraPredicacion =
+          fechasConocidas.isEmpty ? null : fechasConocidas.first;
+      CicloS13Territorio? cicloS13;
+      var ciclosS13 = <CicloS13Territorio>[];
+      if (!esComercial) {
+        try {
+          cicloS13 = await RegistroS13TerritorioService.sincronizarYCargarCiclo(
+            territorioId: ter.id,
+            completo: territorioCompletoAhora,
+            fechaCierre: cierreExacto,
+            permitirEscritura:
+                !dirsSnap.metadata.isFromCache && !terSnap.metadata.isFromCache,
+          );
+          ciclosS13 = await RegistroS13TerritorioService.cargarCiclosDelPeriodo(
+            territorioId: ter.id,
+            desde: desdePeriodo,
+            hasta: hastaPeriodo,
+          );
+        } on FirebaseException catch (error) {
+          debugPrint('No se pudo sincronizar el registro S-13: $error');
+        }
+      }
+
+      final fechasEnvioTarjetas = tarjSnap.docs
+          .where((t) {
+            final data = t.data();
+            return data['enviado_tipo'] == 'publicador' ||
+                (data['enviado_tipo'] == null &&
+                    (data['publicador_email'] != null ||
+                        data['asignado_a'] != null));
+          })
+          .map((t) {
+            final data = t.data();
+            return _leerFechaEstadistica(
+                data['enviado_en'] ?? data['asignado_en']);
+          })
+          .whereType<DateTime>()
+          .toList()
+        ..sort();
+      final inicioAproximado =
+          fechasEnvioTarjetas.isEmpty ? null : fechasEnvioTarjetas.first;
+      final cicloTrabajo = _CicloTrabajo(
+        inicio: cicloS13?.inicio ?? inicioAproximado,
+        cierre: cicloS13?.cierre ?? cierreExacto,
+        inicioVerificado: cicloS13 != null,
+        enCurso: cicloS13?.enCurso ?? !territorioCompletoAhora,
+      );
+
       porTerritorio[terNombre] = _DatosTerritorio(
         totalDirecciones: dirsTer.length,
         completadas: completadasTer,
         removidas: removidasTer,
         totalTarjetas: totalTarjetas,
         tarjetasCompletadas: tarjetasCompletadas,
+        cicloTrabajo: cicloTrabajo,
+        esComercial: esComercial,
+        ciclosS13: ciclosS13,
+        primeraPredicacion: primeraPredicacion,
       );
     }
 
     // Orden estable por volumen: la tabla del informe se lee de mayor a menor
     // en vez del orden arbitrario en que Firestore devuelve los territorios.
+    // Orden personalizado: Tindiquera inmediatamente después de Iguaçu.
+    const ordenTerritorios = [
+      'CACHOEIRA',
+      'CAMPINA DA BARRA',
+      'CENTRO',
+      'COSTEIRA',
+      'IGUAÇU',
+      'TINDIQUERA',
+    ];
     final porTerritorioOrdenado = Map<String, _DatosTerritorio>.fromEntries(
       porTerritorio.entries.toList()
         ..sort((a, b) {
-          final porDir =
-              b.value.totalDirecciones.compareTo(a.value.totalDirecciones);
-          return porDir != 0 ? porDir : a.key.compareTo(b.key);
+          final ia = ordenTerritorios.indexOf(a.key.toUpperCase());
+          final ib = ordenTerritorios.indexOf(b.key.toUpperCase());
+          if (ia != -1 && ib != -1) return ia.compareTo(ib);
+          if (ia != -1) return -1;
+          if (ib != -1) return 1;
+          return a.key.compareTo(b.key);
         }),
     );
 
@@ -749,8 +1389,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
             final sd = snap.data() ?? {};
             pendientes = (sd['total_faltantes'] as num?)?.toInt() ?? 0;
             // La foto es el registro histórico: si las marcas por dirección
-            // se perdieron después del cierre, sigue diciendo cuántas se
-            // entregaron. Se toma el mayor para no pisar marcas más nuevas.
+            // se perdieron después del cierre (p. ej. reinicio de ciclo),
+            // recuperar entregadas a partir de base - faltantes.
             final enFoto =
                 (sd['total_invitaciones_dejadas'] as num?)?.toInt() ?? 0;
             if (enFoto > entregadas) entregadas = enFoto;
@@ -780,6 +1420,17 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         final aplicaHistorico = historico != null &&
             fechaInicio != null &&
             _claveMes(fechaInicio) == historico.mesInicio;
+
+        // Recuperar entregadas a partir de la foto de cierre si las marcas
+        // por dirección se perdieron (p. ej. reinicio de ciclo), salvo que
+        // exista un dato histórico explícito para esta campaña.
+        if (!(historico != null && aplicaHistorico && historico.completadas != null)) {
+          final baseParaFoto = (cd['base_direcciones'] as num?)?.toInt();
+          final desdeFoto = (baseParaFoto != null && pendientes > 0)
+              ? (baseParaFoto - pendientes).clamp(0, baseParaFoto)
+              : 0;
+          if (desdeFoto > entregadas) entregadas = desdeFoto;
+        }
 
         var totalDirecciones = entregadas + pendientes;
 
@@ -825,14 +1476,20 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     }
 
     return _DatosEstadisticas(
-      totalActivas: totalActivas,
       cierrePeriodo: cierrePeriodo,
+      totalActivasReal: totalActivas,
       pisoInicial: pisoInicial,
-      completadasCierre: completadasCierre,
       totalRemovidas: totalRemovidas,
       predicadasPorMes: predicadasPorMes,
       meses: meses,
       porTerritorio: porTerritorioOrdenado,
+      progresoCampo: progresoCampo,
+      progresoComercial: progresoComercial,
+      estadoCicloColectivo: estadoCicloColectivo,
+      ciclosColectivosPeriodo: ciclosColectivosPeriodo,
+      totalTerritoriosCampo: porTerritorio.values
+          .where((territorio) => !territorio.esComercial)
+          .length,
       nuevasPeriodo: nuevasPeriodoTotal,
       removidasPeriodo: removidasPeriodoTotal,
       restauradasPeriodo: restauradasPeriodoTotal,
@@ -843,7 +1500,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
       eliminadasPorMes: eliminadasPorMes,
       totalTerritorios: terSnap.docs.where((d) {
         final dd = (d.data() as Map<String, dynamic>?) ?? {};
-        return dd['tipo'] != 'base';
+        return !ProgresoTerritorios.esTerritorioBase(dd['tipo']?.toString());
       }).length,
       campanas: campanas,
     );
@@ -886,12 +1543,9 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
   }
 
   Widget _buildResumenGlobal(_DatosEstadisticas datos) {
-    final porcentaje = datos.cobertura;
-    final incluyeMesActual =
-        datos.meses.contains(_claveMes(DateTime.now()));
-    final etiquetaDirecciones = incluyeMesActual
-        ? context.t('stat_total_addresses')
-        : context.t('stat_addresses_at_close');
+    final progreso = datos.progresoCampo;
+    final porcentaje = progreso.porcentaje * 100;
+    final etiquetaDirecciones = context.t('territory_field_addresses');
 
     return Column(
       children: [
@@ -912,7 +1566,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
-                    context.t('stat_prediction_progress'),
+                    context.t('territory_field_progress'),
                     style: TextStyle(
                       color: Colors.white,
                       fontWeight: FontWeight.bold,
@@ -944,7 +1598,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
-                    '${datos.completadasCierre} ${context.t('stat_completed').toLowerCase()}',
+                    '${progreso.completadas} ${context.t('stat_completed').toLowerCase()}',
                     style: TextStyle(
                       color: Colors.white.withOpacity(0.85),
                       fontSize: 12,
@@ -952,7 +1606,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                     ),
                   ),
                   Text(
-                    '${datos.pendientesCierre} '
+                    '${progreso.pendientes} '
                     '${context.t('stat_pending').toLowerCase()}',
                     style: TextStyle(
                       color: Colors.white.withOpacity(0.85),
@@ -964,8 +1618,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
               ),
               const SizedBox(height: 4),
               Text(
-                context.t('stat_coverage_hint',
-                    args: ['${datos.cierrePeriodo}']),
+                context
+                    .t('stat_field_coverage_hint', args: ['${progreso.total}']),
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: Colors.white.withOpacity(0.65),
@@ -982,7 +1636,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
           children: [
             Expanded(
               child: _metricaCard(
-                '${datos.cierrePeriodo}',
+                '${progreso.total}',
                 etiquetaDirecciones,
                 Icons.home_work_outlined,
                 Colors.blue,
@@ -991,7 +1645,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
             const SizedBox(width: 8),
             Expanded(
               child: _metricaCard(
-                '${datos.completadasCierre}',
+                '${progreso.completadas}',
                 context.t('stat_completed'),
                 Icons.check_circle_outline,
                 _verde,
@@ -1004,7 +1658,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
           children: [
             Expanded(
               child: _metricaCard(
-                '${datos.pendientesCierre}',
+                '${progreso.pendientes}',
                 context.t('stat_pending'),
                 Icons.schedule,
                 Colors.orange,
@@ -1070,8 +1724,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     final positivo = pct >= 0;
     // Si el período es un mes cerrado, el segundo número no es el total de
     // hoy sino el cierre de ese mes; la etiqueta lo dice.
-    final incluyeMesActual =
-        datos.meses.contains(_claveMes(DateTime.now()));
+    final incluyeMesActual = datos.meses.contains(_claveMes(DateTime.now()));
 
     const colorAzul = Colors.blue;
 
@@ -1221,8 +1874,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
   }
 
   Future<void> _editarPisoInicial(_DatosEstadisticas datos) async {
-    final ctrl =
-        TextEditingController(text: '${datos.pisoInicial}');
+    final ctrl = TextEditingController(text: '${datos.pisoInicial}');
     final nuevo = await showDialog<int>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1303,8 +1955,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
           ),
           Text(
             label,
-            style: TextStyle(
-                fontSize: 9, color: Colors.grey[600], height: 1.2),
+            style: TextStyle(fontSize: 9, color: Colors.grey[600], height: 1.2),
             textAlign: TextAlign.center,
             maxLines: 2,
           ),
@@ -1395,7 +2046,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
   }
 
   Widget _buildGraficoTorta(_DatosEstadisticas datos) {
-    final total = datos.cierrePeriodo;
+    final progreso = datos.progresoCampo;
+    final total = progreso.total;
     if (total == 0) {
       return Container(
         padding: const EdgeInsets.all(20),
@@ -1410,8 +2062,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
       );
     }
 
-    final completadasPct = datos.cobertura / 100;
-    final pendientesPct = datos.pendientesCierre / total;
+    final completadasPct = progreso.porcentaje;
+    final pendientesPct = progreso.pendientes / total;
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -1428,11 +2080,11 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
       ),
       child: Column(
         children: [
-          _barraDistribucion(context.t('stat_completed'),
-              datos.completadasCierre, total, completadasPct, _verde),
+          _barraDistribucion(context.t('stat_completed'), progreso.completadas,
+              total, completadasPct, _verde),
           const SizedBox(height: 8),
-          _barraDistribucion(context.t('stat_pending'),
-              datos.pendientesCierre, total, pendientesPct, Colors.orange),
+          _barraDistribucion(context.t('stat_pending'), progreso.pendientes,
+              total, pendientesPct, Colors.orange),
         ],
       ),
     );
@@ -1509,9 +2161,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
     // una que corre de fines de octubre a principios de noviembre figura en
     // ambos meses y deja de figurar en diciembre. El progreso mostrado es el
     // acumulado de la campaña, no se corta por mes.
-    final campanasPeriodo = datos.campanas
-        .where((c) => _campanaEnPeriodo(c, datos.meses))
-        .toList();
+    final campanasPeriodo =
+        datos.campanas.where((c) => _campanaEnPeriodo(c, datos.meses)).toList();
 
     if (campanasPeriodo.isEmpty) {
       return Container(
@@ -1595,8 +2246,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                       child: Text(
                         '${context.t('stat_period')}: '
                         '${_fmtFecha(c.fechaInicio)} - ${_fmtFecha(c.fechaFin)}',
-                        style:
-                            TextStyle(fontSize: 11, color: Colors.grey[600]),
+                        style: TextStyle(fontSize: 11, color: Colors.grey[600]),
                       ),
                     ),
                   ],
@@ -1605,8 +2255,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                 // Progreso
                 if (c.sinRegistro)
                   Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 8),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                     decoration: BoxDecoration(
                       color: Colors.orange.shade50,
                       borderRadius: BorderRadius.circular(8),
@@ -1624,8 +2274,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                             '${context.t('stat_campana_trabajadas')} · '
                             '${context.t('stat_campana_sin_registro')}',
                             style: TextStyle(
-                                fontSize: 10,
-                                color: Colors.orange.shade900),
+                                fontSize: 10, color: Colors.orange.shade900),
                           ),
                         ),
                       ],
@@ -1732,7 +2381,10 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                         ),
                       ),
                       Text(
-                        context.t('stat_addr_count_cards', args: ['${datos.totalDirecciones}', '${datos.totalTarjetas}']),
+                        context.t('stat_addr_count_cards', args: [
+                          '${datos.totalDirecciones}',
+                          '${datos.totalTarjetas}'
+                        ]),
                         style: TextStyle(fontSize: 11, color: Colors.grey[600]),
                       ),
                     ],
@@ -1794,9 +2446,10 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
               children: [
                 _miniMetrica('${datos.completadas}',
                     context.t('stat_completed'), _verde),
-                _miniMetrica('${datos.pendientes}',
-                    context.t('stat_pending'), Colors.orange),
-                _miniMetrica('${datos.removidas}', context.t('stat_removed'), Colors.red),
+                _miniMetrica('${datos.pendientes}', context.t('stat_pending'),
+                    Colors.orange),
+                _miniMetrica('${datos.removidas}', context.t('stat_removed'),
+                    Colors.red),
                 _miniMetrica(
                     '${datos.tarjetasCompletadas}/${datos.totalTarjetas}',
                     context.t('stat_cards'),
@@ -1897,9 +2550,12 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
   Future<void> _exportarPDF(_DatosEstadisticas datos) async {
     try {
       // Mostrar loading
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('📊 ${context.t('stat_generating_pdf')}'), duration: Duration(seconds: 30)),
-      );
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('📊 ${context.t('stat_generating_pdf')}'),
+              duration: Duration(seconds: 30)),
+        );
 
       final pdf = pw.Document();
       final ahora = DateTime.now();
@@ -1908,18 +2564,98 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
           '${ahora.day.toString().padLeft(2, '0')}/${ahora.month.toString().padLeft(2, '0')}/${ahora.year}';
 
       // ── INFORME REDACTADO POR IA (Groq) ──────────────────
+      // Tipo de informe según el período cargado, para que el texto hable de
+      // lo que realmente es (anual = año teocrático completo).
+      final String tipoInforme;
+      if (_mesSeleccionado != null || _mesesSeleccionados == 1) {
+        tipoInforme = 'mensual';
+      } else if (_mesesSeleccionados == 3) {
+        tipoInforme = 'trimestral';
+      } else if (_mesesSeleccionados == 12) {
+        tipoInforme = 'anual';
+      } else {
+        tipoInforme = 'semestral';
+      }
+      int sumaMeses(Map<String, int> mapa, List<String> g) =>
+          g.fold<int>(0, (a, m) => a + (mapa[m] ?? 0));
+      final movimientoPorMes = [
+        for (final m in datos.meses)
+          {
+            'mes': _nombreMes(m),
+            'nuevas': datos.nuevasPorMes[m] ?? 0,
+            'removidas': datos.removidasPorMes[m] ?? 0,
+            'restauradas': datos.restauradasPorMes[m] ?? 0,
+            'eliminadas': datos.eliminadasPorMes[m] ?? 0,
+            'completadas': datos.predicadasPorMes[m] ?? 0,
+          },
+      ];
+      final movimientoPorTrimestre = [];
+      if (tipoInforme == 'anual') {
+        for (var i = 0; i < datos.meses.length; i += 3) {
+          final fin = i + 3 > datos.meses.length ? datos.meses.length : i + 3;
+          final g = datos.meses.sublist(i, fin);
+          movimientoPorTrimestre.add({
+            'trimestre': g.length == 1
+                ? _nombreMes(g.first)
+                : '${_nombreMes(g.first)} - ${_nombreMes(g.last)}',
+            'nuevas': sumaMeses(datos.nuevasPorMes, g),
+            'removidas': sumaMeses(datos.removidasPorMes, g),
+            'restauradas': sumaMeses(datos.restauradasPorMes, g),
+            'eliminadas': sumaMeses(datos.eliminadasPorMes, g),
+            'completadas': sumaMeses(datos.predicadasPorMes, g),
+          });
+        }
+      }
+      final String instruccionesTipo;
+      if (tipoInforme == 'anual') {
+        instruccionesTipo =
+            'Este es el informe ANUAL del año teocrático (septiembre a agosto), '
+            'de uso interno. Redáctalo como un balance corporativo del año '
+            'completo: resume la evolución trimestre a trimestre, los hitos del '
+            'año (ciclos colectivos completados, crecimiento neto del '
+            'directorio, cobertura de campo y comercial) y cierra con las '
+            'prioridades para el nuevo año teocrático. No lo llames mensual ni '
+            'semestral.';
+      } else if (tipoInforme == 'semestral') {
+        instruccionesTipo =
+            'Este es el informe SEMESTRAL de ${datos.meses.length} meses '
+            '($periodoTexto), el que se presenta al viajante. Redáctalo como un '
+            'balance de esos meses; no lo llames mensual ni anual.';
+      } else {
+        instruccionesTipo = '';
+      }
+
       String informeIA = '';
       try {
         informeIA = await GroqReporteService.generarInformeEjecutivo(
           resumen: {
+            'tipo_informe': tipoInforme,
+            'cantidad_meses': datos.meses.length,
+            if (instruccionesTipo.isNotEmpty)
+              'instrucciones_redaccion': instruccionesTipo,
+            'movimiento_por_mes': movimientoPorMes,
+            if (movimientoPorTrimestre.isNotEmpty)
+              'movimiento_por_trimestre': movimientoPorTrimestre,
             'periodo': periodoTexto,
             'meses_incluidos': datos.meses,
             'piso_inicial': datos.pisoInicial,
-            'cierre_periodo': datos.cierrePeriodo,
-            'direcciones_completadas': datos.completadasCierre,
-            'direcciones_pendientes': datos.pendientesCierre,
-            'cobertura_porcentaje': datos.cobertura.toStringAsFixed(1),
+            'cierre_periodo_directorio': datos.cierrePeriodo,
+            'progreso_campo': {
+              'total': datos.progresoCampo.total,
+              'completadas': datos.progresoCampo.completadas,
+              'pendientes': datos.progresoCampo.pendientes,
+              'cobertura_porcentaje':
+                  (datos.progresoCampo.porcentaje * 100).toStringAsFixed(1),
+            },
+            'progreso_comercial': {
+              'total': datos.progresoComercial.total,
+              'completadas': datos.progresoComercial.completadas,
+              'pendientes': datos.progresoComercial.pendientes,
+              'cobertura_porcentaje':
+                  (datos.progresoComercial.porcentaje * 100).toStringAsFixed(1),
+            },
             'nuevas_periodo': datos.nuevasPeriodo,
+            'bajas_periodo': datos.bajasPeriodo,
             'removidas_periodo': datos.removidasPeriodo,
             'restauradas_periodo': datos.restauradasPeriodo,
             'eliminadas_permanente': datos.eliminadasPeriodo,
@@ -1927,6 +2663,14 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
             'crecimiento_porcentaje': datos.crecimientoPorcentaje,
             'total_removidas_historico': datos.totalRemovidas,
             'total_territorios': datos.totalTerritorios,
+            ..._resumenTerritoriosParaIA(datos),
+            'ciclos_colectivos_periodo': _cierresColectivos(datos)
+                .map((c) => {
+                      'estado': c.estado,
+                      'total_direcciones': c.totalDirecciones,
+                      'completadas': c.completadas,
+                    })
+                .toList(),
           },
         );
       } catch (e) {
@@ -1966,9 +2710,9 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
           ? context.t('stat_total_now')
           : context.t('stat_total_periodo');
 
-      // ── COBERTURA DEL PERÍODO ─────────────────────────────
-      // Completadas acumuladas sobre el total de direcciones al cierre.
-      final pct = datos.cobertura;
+      // El informe conserva movimientos históricos del directorio y muestra
+      // aparte el progreso actual de campo y comercial.
+      final pct = datos.progresoCampo.porcentaje * 100;
 
       // ── CAMPAÑAS DEL PERÍODO ──────────────────────────────
       // Mismo filtro que la pantalla: solo las campañas cuyo rango de fechas
@@ -1976,6 +2720,29 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
       final campanasPeriodo = datos.campanas
           .where((c) => _campanaEnPeriodo(c, datos.meses))
           .toList();
+      final territoriosCampo = datos.porTerritorio.entries
+          .where((entry) => !entry.value.esComercial)
+          .toList();
+      final comerciales = datos.porTerritorio.entries
+          .where((entry) => entry.value.esComercial)
+          .toList();
+      final territorioComercial =
+          comerciales.isEmpty ? null : comerciales.first;
+      final frecuenciaFilas = _frecuenciaFilasDe(datos);
+       const ciclosEnPaginaDetalle = 8;
+      final ciclosContinuacion =
+          frecuenciaFilas.skip(ciclosEnPaginaDetalle).toList();
+      const ciclosPorPagina = 22;
+      final paginasContinuacion =
+          (ciclosContinuacion.length / ciclosPorPagina).ceil();
+      const ciclosColectivosEnDetalle = 2;
+      final ciclosColectivosContinuacion = _cierresColectivos(datos)
+          .skip(ciclosColectivosEnDetalle)
+          .toList();
+      const ciclosColectivosPorPagina = 18;
+      final paginasCiclosColectivos =
+          (ciclosColectivosContinuacion.length / ciclosColectivosPorPagina)
+              .ceil();
 
       // ── PÁGINA 1: RESUMEN EJECUTIVO ───────────────────────
       pdf.addPage(
@@ -1992,7 +2759,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                 pw.Container(
                   height: 120,
                   color: colorVerde,
-                  padding: const pw.EdgeInsets.symmetric(horizontal: 40, vertical: 24),
+                  padding: const pw.EdgeInsets.symmetric(
+                      horizontal: 40, vertical: 24),
                   child: pw.Row(
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                     crossAxisAlignment: pw.CrossAxisAlignment.center,
@@ -2025,7 +2793,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                         mainAxisAlignment: pw.MainAxisAlignment.center,
                         children: [
                           pw.Container(
-                            padding: const pw.EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                            padding: const pw.EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 6),
                             decoration: pw.BoxDecoration(
                               color: colorVerdeClaro,
                               borderRadius: pw.BorderRadius.circular(20),
@@ -2051,7 +2820,16 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                 pw.Expanded(
                   child: pw.Padding(
                     padding: const pw.EdgeInsets.all(32),
-                    child: pw.Column(
+                    // Si el contenido es más alto que la página se reduce en
+                    // lugar de recortarse (antes «Movimiento del período»
+                    // quedaba cortado).
+                    child: pw.FittedBox(
+                      fit: pw.BoxFit.scaleDown,
+                      alignment: pw.Alignment.topCenter,
+                      child: pw.SizedBox(
+                        width: PdfPageFormat.a4.width - 64,
+                        child: pw.Column(
+                      mainAxisSize: pw.MainAxisSize.min,
                       crossAxisAlignment: pw.CrossAxisAlignment.stretch,
                       children: [
                         // ── KPIs principales ──────────────────────────
@@ -2065,28 +2843,36 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                         pw.Row(
                           children: [
                             _pdfKpi(
-                                incluyeMesActual
-                                    ? context.t('stat_total_addresses')
-                                    : context.t('stat_addresses_at_close'),
-                                '${datos.cierrePeriodo}',
+                                context.t('territory_field_addresses'),
+                                '${datos.progresoCampo.total}',
                                 colorMorado,
                                 colorBlanco),
                             pw.SizedBox(width: 10),
-                            _pdfKpi(context.t('stat_completed'),
-                                '${datos.completadasCierre}', colorVerde, colorBlanco),
+                            _pdfKpi(
+                                context.t('stat_completed'),
+                                '${datos.progresoCampo.completadas}',
+                                colorVerde,
+                                colorBlanco),
                             pw.SizedBox(width: 10),
-                            _pdfKpi(context.t('stat_pending'),
-                                '${datos.pendientesCierre}', colorNaranja, colorBlanco),
+                            _pdfKpi(
+                                context.t('stat_pending'),
+                                '${datos.progresoCampo.pendientes}',
+                                colorNaranja,
+                                colorBlanco),
                             pw.SizedBox(width: 10),
-                            _pdfKpi(context.t('stat_territories'),
-                                '${datos.totalTerritorios}', colorAzul, colorBlanco),
+                            _pdfKpi(
+                                context.t('stat_territories'),
+                                '${datos.totalTerritoriosCampo}',
+                                colorAzul,
+                                colorBlanco),
                           ],
                         ),
 
                         pw.SizedBox(height: 24),
 
                         // ── Cobertura de predicación ───────────────────
-                        pw.Text(context.t('stat_pdf_period_coverage').toUpperCase(),
+                        pw.Text(
+                            context.t('stat_pdf_period_coverage').toUpperCase(),
                             style: pw.TextStyle(
                                 fontSize: 11,
                                 fontWeight: pw.FontWeight.bold,
@@ -2108,7 +2894,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                     pw.MainAxisAlignment.spaceBetween,
                                 children: [
                                   pw.Text(
-                                      '${context.t('stat_completed')} / ${context.t('stat_total_addresses').toLowerCase()}',
+                                      '${context.t('stat_completed')} / ${context.t('territory_field_addresses').toLowerCase()}',
                                       style: pw.TextStyle(
                                           fontSize: 12, color: colorTexto)),
                                   pw.Text('${pct.toStringAsFixed(1)}%',
@@ -2135,13 +2921,13 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                     pw.MainAxisAlignment.spaceBetween,
                                 children: [
                                   pw.Text(
-                                      '${datos.completadasCierre} ${context.t('stat_completed').toLowerCase()}',
+                                      '${datos.progresoCampo.completadas} ${context.t('stat_completed').toLowerCase()}',
                                       style: pw.TextStyle(
                                           fontSize: 10,
                                           color: colorVerde,
                                           fontWeight: pw.FontWeight.bold)),
                                   pw.Text(
-                                      '${datos.pendientesCierre} ${context.t('stat_pending').toLowerCase()}',
+                                      '${datos.progresoCampo.pendientes} ${context.t('stat_pending').toLowerCase()}',
                                       style: pw.TextStyle(
                                           fontSize: 10,
                                           color: colorNaranja,
@@ -2150,13 +2936,22 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                               ),
                               pw.SizedBox(height: 6),
                               pw.Text(
-                                  context.t('stat_coverage_hint', args: [
-                                    '${datos.cierrePeriodo}'
-                                  ]),
+                                  context.t('stat_field_coverage_hint',
+                                      args: ['${datos.progresoCampo.total}']),
                                   style: pw.TextStyle(
                                       fontSize: 8.5, color: colorTextoSuave)),
                             ],
                           ),
+                        ),
+
+                        pw.SizedBox(height: 10),
+                        _pdfCicloActualCard(
+                          datos,
+                          colorVerde: colorVerde,
+                          colorAzul: colorAzul,
+                          colorTexto: colorTexto,
+                          colorTextoSuave: colorTextoSuave,
+                          colorGrisMedio: colorGrisMedio,
                         ),
 
                         pw.SizedBox(height: 22),
@@ -2198,7 +2993,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                             border: pw.Border.all(color: colorVerde),
                           ),
                           child: pw.Row(
-                            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                            mainAxisAlignment:
+                                pw.MainAxisAlignment.spaceBetween,
                             crossAxisAlignment: pw.CrossAxisAlignment.center,
                             children: [
                               pw.Column(
@@ -2219,42 +3015,62 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                   ),
                                   pw.SizedBox(height: 2),
                                   pw.Text(
-                                    'Nuevas ${datos.nuevasPeriodo} · Restauradas ${datos.restauradasPeriodo} · Removidas ${datos.removidasPeriodo}',
+                                    'Nuevas ${datos.nuevasPeriodo} · Restauradas ${datos.restauradasPeriodo} · Bajas ${datos.bajasPeriodo}${datos.eliminadasPeriodo > 0 ? ' (${datos.removidasPeriodo} remov. + ${datos.eliminadasPeriodo} elim.)' : ''}',
                                     style: pw.TextStyle(
                                         fontSize: 9, color: colorTextoSuave),
                                   ),
                                 ],
                               ),
-                              pw.Text(
-                                '${datos.crecimientoNeto >= 0 ? '+' : ''}${datos.crecimientoNeto} (${datos.crecimientoPorcentaje >= 0 ? '+' : ''}${datos.crecimientoPorcentaje.toStringAsFixed(1)}%)',
-                                style: pw.TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: pw.FontWeight.bold,
-                                    color: datos.crecimientoNeto >= 0
-                                        ? colorVerde
-                                        : PdfColor.fromHex('#B71C1C')),
+                              // Número grande = direcciones netas; debajo, el
+                              // porcentaje con su base para que se entienda
+                              // el cálculo sin explicación aparte.
+                              pw.Column(
+                                crossAxisAlignment: pw.CrossAxisAlignment.end,
+                                children: [
+                                  pw.Text(
+                                    '${datos.crecimientoNeto >= 0 ? '+' : ''}${datos.crecimientoNeto} ${datos.crecimientoNeto.abs() == 1 ? 'dirección' : 'direcciones'}',
+                                    style: pw.TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: pw.FontWeight.bold,
+                                        color: datos.crecimientoNeto >= 0
+                                            ? colorVerde
+                                            : PdfColor.fromHex('#B71C1C')),
+                                  ),
+                                  pw.SizedBox(height: 2),
+                                  pw.Text(
+                                    '${datos.crecimientoPorcentaje >= 0 ? '+' : ''}${datos.crecimientoPorcentaje.toStringAsFixed(1)}% sobre el piso inicial (${datos.pisoInicial})',
+                                    style: pw.TextStyle(
+                                        fontSize: 8.5,
+                                        color: colorTextoSuave),
+                                  ),
+                                ],
                               ),
                             ],
                           ),
                         ),
                       ],
                     ),
+                      ),
+                    ),
                   ),
                 ),
 
-                // Footer
-                pw.Container(
-                  height: 36,
-                  color: PdfColor.fromHex('#F9FBE7'),
-                  padding: const pw.EdgeInsets.symmetric(horizontal: 40),
-                  child: pw.Row(
-                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                    crossAxisAlignment: pw.CrossAxisAlignment.center,
-                    children: [
-                      pw.Text('Congregación Española · Araucária Sur · Paraná, Brasil',
-                          style: pw.TextStyle(fontSize: 8, color: colorTextoSuave)),
+                   // Footer
+                   pw.Container(
+                     height: 36,
+                     color: PdfColor.fromHex('#F9FBE7'),
+                     padding: const pw.EdgeInsets.symmetric(horizontal: 40),
+                     child: pw.Row(
+                       mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                       crossAxisAlignment: pw.CrossAxisAlignment.center,
+                       children: [
+                         pw.Text(
+                             'Congregación Española · Araucária Sur · Paraná, Brasil',
+                          style: pw.TextStyle(
+                              fontSize: 8, color: colorTextoSuave)),
                       pw.Text('Página 1',
-                          style: pw.TextStyle(fontSize: 8, color: colorTextoSuave)),
+                          style: pw.TextStyle(
+                              fontSize: 8, color: colorTextoSuave)),
                     ],
                   ),
                 ),
@@ -2272,33 +3088,80 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
             margin: const pw.EdgeInsets.all(0),
           ),
           build: (pw.Context ctx) {
-            final maxMv = [
-                  ...datos.nuevasPorMes.values,
-                  ...datos.removidasPorMes.values,
-                  ...datos.restauradasPorMes.values,
-                ].fold<int>(0, (a, b) => a > b ? a : b) +
-                1;
+            // Informe anual (más de 6 meses): se agrupa por trimestre para que
+            // la gráfica y la tabla sean más generales y legibles.
+            final porTrimestre = datos.meses.length > 6;
+            final grupos = <List<String>>[];
+            if (porTrimestre) {
+              for (var i = 0; i < datos.meses.length; i += 3) {
+                final fin =
+                    i + 3 > datos.meses.length ? datos.meses.length : i + 3;
+                grupos.add(datos.meses.sublist(i, fin));
+              }
+            } else {
+              for (final m in datos.meses) {
+                grupos.add([m]);
+              }
+            }
+            int suma(Map<String, dynamic> mapa, List<String> g) =>
+                g.fold<int>(0, (a, m) => a + ((mapa[m] ?? 0) as num).toInt());
+            String etiquetaGrupo(List<String> g) => g.length == 1
+                ? _nombreMes(g.first)
+                : '${_nombreMes(g.first)} - ${_nombreMes(g.last)}';
+            String etiquetaCortaGrupo(List<String> g) => g.length == 1
+                ? _etiquetaMesCorta(g.first)
+                : '${_etiquetaMesCorta(g.first)}-${_etiquetaMesCorta(g.last)}';
 
-            // Fila por mes con el cierre acumulado: el piso del mes siguiente
-            // es el cierre del anterior. Hace visible qué aportó cada mes,
-            // incluido octubre cuando el período es trimestral.
+            final colorEliminadas = PdfColor.fromHex('#B71C1C');
+            final maxMv = grupos
+                    .expand((g) => [
+                          suma(datos.nuevasPorMes, g),
+                          suma(datos.removidasPorMes, g) +
+                              suma(datos.eliminadasPorMes, g),
+                          suma(datos.restauradasPorMes, g),
+                        ])
+                    .fold<int>(0, (a, b) => a > b ? a : b) +
+                1;
+            final anchoBarra = grupos.length > 6
+                ? 9.0
+                : grupos.length > 3
+                    ? 14.0
+                    : 20.0;
+            final espacioEntreBarras = grupos.length > 6 ? 2.0 : 4.0;
+
+            // Fila por mes (o trimestre) con el cierre acumulado: el piso del
+            // siguiente es el cierre del anterior.
             final filasMes = <List<String>>[];
             var pisoMes = datos.pisoInicial;
-            for (final mes in datos.meses) {
-              final n = datos.nuevasPorMes[mes] ?? 0;
-              final r = datos.restauradasPorMes[mes] ?? 0;
-              final x = datos.removidasPorMes[mes] ?? 0;
-              final cierreMes = pisoMes + n + r - x;
+            for (final g in grupos) {
+              final n = suma(datos.nuevasPorMes, g);
+              final r = suma(datos.restauradasPorMes, g);
+              final x = suma(datos.removidasPorMes, g);
+              final e = suma(datos.eliminadasPorMes, g);
+              final cierreMes = pisoMes + n + r - x - e;
               filasMes.add([
-                _nombreMes(mes),
+                etiquetaGrupo(g),
                 '$pisoMes',
                 '$n',
                 '$r',
                 '$x',
-                '${datos.predicadasPorMes[mes] ?? 0}',
+                '$e',
+                '${suma(datos.predicadasPorMes, g)}',
                 '$cierreMes',
               ]);
               pisoMes = cierreMes;
+            }
+            if (porTrimestre) {
+              filasMes.add([
+                'TOTAL',
+                '${datos.pisoInicial}',
+                '${suma(datos.nuevasPorMes, datos.meses)}',
+                '${suma(datos.restauradasPorMes, datos.meses)}',
+                '${suma(datos.removidasPorMes, datos.meses)}',
+                '${suma(datos.eliminadasPorMes, datos.meses)}',
+                '${suma(datos.predicadasPorMes, datos.meses)}',
+                '$pisoMes',
+              ]);
             }
 
             return pw.Column(
@@ -2312,7 +3175,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                     crossAxisAlignment: pw.CrossAxisAlignment.center,
                     children: [
-                      pw.Text('MOVIMIENTO MENSUAL · $periodoTexto',
+                      pw.Text(
+                          '${porTrimestre ? 'MOVIMIENTO POR TRIMESTRE' : 'MOVIMIENTO MENSUAL'} · $periodoTexto',
                           style: pw.TextStyle(
                               color: colorBlanco,
                               fontSize: 13,
@@ -2335,14 +3199,19 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                         pw.Row(
                           mainAxisAlignment: pw.MainAxisAlignment.center,
                           children: [
-                            _pdfLeyenda(colorAzul, context.t('stat_new_addresses')),
+                            _pdfLeyenda(
+                                colorAzul, context.t('stat_new_addresses')),
                             pw.SizedBox(width: 16),
-                            _pdfLeyenda(colorNaranja, context.t('stat_removed')),
+                            _pdfLeyenda(
+                                colorNaranja, context.t('stat_removed')),
                             pw.SizedBox(width: 16),
                             _pdfLeyenda(colorVerde, context.t('stat_restored')),
+                            pw.SizedBox(width: 16),
+                            _pdfLeyenda(colorEliminadas,
+                                context.t('stat_permanently_deleted')),
                           ],
                         ),
-                        pw.SizedBox(height: 24),
+                        pw.SizedBox(height: 16),
                         // Barras agrupadas por mes: valor encima de cada barra
                         // (solo si es > 0), línea base y rótulos alineados.
                         pw.Expanded(
@@ -2351,45 +3220,111 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                               pw.Expanded(
                                 child: pw.Row(
                                   crossAxisAlignment: pw.CrossAxisAlignment.end,
-                                  mainAxisAlignment: pw.MainAxisAlignment.spaceEvenly,
-                                  children: datos.meses.map((mes) {
-                                    final nuevas = datos.nuevasPorMes[mes] ?? 0;
-                                    final removidas = datos.removidasPorMes[mes] ?? 0;
-                                    final restauradas = datos.restauradasPorMes[mes] ?? 0;
-                                    pw.Widget barra(int valor, double h, PdfColor color) {
+                                  mainAxisAlignment:
+                                      pw.MainAxisAlignment.spaceEvenly,
+                                  children: grupos.map((g) {
+                                    final nuevas = suma(datos.nuevasPorMes, g);
+                                    final removidas =
+                                        suma(datos.removidasPorMes, g);
+                                    final restauradas =
+                                        suma(datos.restauradasPorMes, g);
+                                    final eliminadas =
+                                        suma(datos.eliminadasPorMes, g);
+                                    pw.Widget barra(
+                                        int valor, double h, PdfColor color) {
                                       return pw.Column(
-                                        mainAxisAlignment: pw.MainAxisAlignment.end,
+                                        mainAxisAlignment:
+                                            pw.MainAxisAlignment.end,
                                         children: [
                                           if (valor > 0) ...[
                                             pw.Text('$valor',
                                                 style: pw.TextStyle(
                                                     fontSize: 7.5,
-                                                    fontWeight: pw.FontWeight.bold,
+                                                    fontWeight:
+                                                        pw.FontWeight.bold,
                                                     color: color)),
                                             pw.SizedBox(height: 2),
                                           ],
                                           pw.Container(
-                                            width: 16,
+                                            width: anchoBarra,
                                             height: valor > 0
-                                                ? (h * 100).clamp(4.0, 100.0)
+                                                ? (h * 280).clamp(4.0, 280.0)
                                                 : 0.0,
                                             decoration: pw.BoxDecoration(
                                                 color: color,
-                                                borderRadius: pw.BorderRadius.vertical(
-                                                    top: pw.Radius.circular(3))),
+                                                borderRadius:
+                                                    pw.BorderRadius.vertical(
+                                                        top: pw.Radius.circular(
+                                                            3))),
                                           ),
                                         ],
                                       );
                                     }
 
+                                    // Bajas = removidas (naranja) + eliminadas (rojo,
+                                    // encima): las eliminadas ya salieron del
+                                    // inventario al removerse, así que forman
+                                    // parte de la misma baja y no son otra barra.
+                                    pw.Widget barraBajas() {
+                                      final total = removidas + eliminadas;
+                                      pw.Widget segmento(int valor,
+                                          PdfColor color, bool arriba) {
+                                        return pw.Container(
+                                          width: anchoBarra,
+                                          height: maxMv > 0
+                                              ? (valor / maxMv * 280)
+                                                  .clamp(3.0, 280.0)
+                                              : 0.0,
+                                          decoration: pw.BoxDecoration(
+                                            color: color,
+                                            borderRadius: arriba
+                                                ? pw.BorderRadius.vertical(
+                                                    top: pw.Radius.circular(3))
+                                                : null,
+                                          ),
+                                        );
+                                      }
+
+                                      return pw.Column(
+                                        mainAxisAlignment:
+                                            pw.MainAxisAlignment.end,
+                                        children: [
+                                          if (total > 0) ...[
+                                            pw.Text('$total',
+                                                style: pw.TextStyle(
+                                                    fontSize: 7.5,
+                                                    fontWeight:
+                                                        pw.FontWeight.bold,
+                                                    color: colorNaranja)),
+                                            pw.SizedBox(height: 2),
+                                          ],
+                                          if (eliminadas > 0)
+                                            segmento(eliminadas,
+                                                colorEliminadas, true),
+                                          if (removidas > 0)
+                                            segmento(removidas, colorNaranja,
+                                                eliminadas == 0),
+                                        ],
+                                      );
+                                    }
+
                                     return pw.Row(
-                                      crossAxisAlignment: pw.CrossAxisAlignment.end,
+                                      crossAxisAlignment:
+                                          pw.CrossAxisAlignment.end,
                                       children: [
-                                        barra(nuevas, maxMv > 0 ? nuevas / maxMv : 0.0, colorAzul),
-                                        pw.SizedBox(width: 3),
-                                        barra(removidas, maxMv > 0 ? removidas / maxMv : 0.0, colorNaranja),
-                                        pw.SizedBox(width: 3),
-                                        barra(restauradas, maxMv > 0 ? restauradas / maxMv : 0.0, colorVerde),
+                                        barra(
+                                            nuevas,
+                                            maxMv > 0 ? nuevas / maxMv : 0.0,
+                                            colorAzul),
+                                        pw.SizedBox(width: espacioEntreBarras),
+                                        barraBajas(),
+                                        pw.SizedBox(width: espacioEntreBarras),
+                                        barra(
+                                            restauradas,
+                                            maxMv > 0
+                                                ? restauradas / maxMv
+                                                : 0.0,
+                                            colorVerde),
                                       ],
                                     );
                                   }).toList(),
@@ -2399,12 +3334,12 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                               pw.Container(height: 1.2, color: colorGrisMedio),
                               pw.SizedBox(height: 6),
                               pw.Row(
-                                mainAxisAlignment: pw.MainAxisAlignment.spaceEvenly,
+                                mainAxisAlignment:
+                                    pw.MainAxisAlignment.spaceEvenly,
                                 children: [
-                                  for (final mes in datos.meses)
+                                  for (final g in grupos)
                                     pw.Expanded(
-                                      child: pw.Text(
-                                          _etiquetaMesCorta(mes),
+                                      child: pw.Text(etiquetaCortaGrupo(g),
                                           textAlign: pw.TextAlign.center,
                                           style: pw.TextStyle(
                                               fontSize: 9, color: colorTexto)),
@@ -2414,7 +3349,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                               pw.SizedBox(height: 12),
                               // Totales del período, para leer el mes sin sumar barras.
                               pw.Text(
-                                  'Período: ${datos.nuevasPeriodo} altas · ${datos.removidasPeriodo} bajas · ${datos.restauradasPeriodo} restauradas · Neto ${datos.crecimientoNeto >= 0 ? '+' : ''}${datos.crecimientoNeto}',
+                                  'Período: ${datos.nuevasPeriodo} altas · ${datos.bajasPeriodo} bajas (${datos.removidasPeriodo} removidas + ${datos.eliminadasPeriodo} eliminadas) · ${datos.restauradasPeriodo} restauradas · Neto ${datos.crecimientoNeto >= 0 ? '+' : ''}${datos.crecimientoNeto}',
                                   style: pw.TextStyle(
                                       fontSize: 9,
                                       fontWeight: pw.FontWeight.bold,
@@ -2432,27 +3367,30 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                   4: pw.FlexColumnWidth(1),
                                   5: pw.FlexColumnWidth(1),
                                   6: pw.FlexColumnWidth(1),
+                                  7: pw.FlexColumnWidth(1),
                                 },
                                 children: [
                                   pw.TableRow(
                                     decoration:
                                         pw.BoxDecoration(color: colorVerde),
                                     children: [
-                                      for (final t in const [
-                                        'MES',
+                                      for (final t in [
+                                        porTrimestre ? 'TRIMESTRE' : 'MES',
                                         'PISO',
                                         'NUEVAS',
                                         'RESTAUR.',
                                         'REMOVIDAS',
+                                        'ELIMIN.',
                                         'COMPLET.',
                                         'CIERRE',
                                       ])
                                         pw.Padding(
-                                          padding: const pw.EdgeInsets
-                                              .symmetric(
+                                          padding:
+                                              const pw.EdgeInsets.symmetric(
                                                   vertical: 5, horizontal: 4),
                                           child: pw.Text(t,
-                                              textAlign: t == 'MES'
+                                              textAlign: (t == 'MES' ||
+                                                      t == 'TRIMESTRE')
                                                   ? pw.TextAlign.left
                                                   : pw.TextAlign.center,
                                               style: pw.TextStyle(
@@ -2475,8 +3413,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                             c < filasMes[i].length;
                                             c++)
                                           pw.Padding(
-                                            padding: const pw.EdgeInsets
-                                                .symmetric(
+                                            padding:
+                                                const pw.EdgeInsets.symmetric(
                                                     vertical: 4.5,
                                                     horizontal: 4),
                                             child: pw.Text(filasMes[i][c],
@@ -2485,12 +3423,10 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                                     : pw.TextAlign.center,
                                                 style: pw.TextStyle(
                                                     fontSize: 8,
-                                                    fontWeight: c == 0 ||
-                                                            c == 6
+                                                    fontWeight: c == 0 || c == 7
                                                         ? pw.FontWeight.bold
-                                                        : pw.FontWeight
-                                                            .normal,
-                                                    color: c == 6
+                                                        : pw.FontWeight.normal,
+                                                    color: c == 7
                                                         ? colorVerde
                                                         : colorTexto)),
                                           ),
@@ -2498,6 +3434,16 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                     ),
                                 ],
                               ),
+                              if (incluyeMesActual &&
+                                  datos.totalActivasReal !=
+                                      datos.cierrePeriodo) ...[
+                                pw.SizedBox(height: 6),
+                                pw.Text(
+                                    'Nota: hoy el directorio tiene ${datos.totalActivasReal} direcciones activas; la diferencia de ${(datos.totalActivasReal - datos.cierrePeriodo).abs()} con el cierre corresponde a movimientos sin registro mensual.',
+                                    style: pw.TextStyle(
+                                        fontSize: 7.5,
+                                        color: colorTextoSuave)),
+                              ],
                             ],
                           ),
                         ),
@@ -2514,10 +3460,13 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                     crossAxisAlignment: pw.CrossAxisAlignment.center,
                     children: [
-                      pw.Text('Congregación Española · Araucária Sur · Paraná, Brasil',
-                          style: pw.TextStyle(fontSize: 8, color: colorTextoSuave)),
+                      pw.Text(
+                          'Congregación Española · Araucária Sur · Paraná, Brasil',
+                          style: pw.TextStyle(
+                              fontSize: 8, color: colorTextoSuave)),
                       pw.Text('Página 2',
-                          style: pw.TextStyle(fontSize: 8, color: colorTextoSuave)),
+                          style: pw.TextStyle(
+                              fontSize: 8, color: colorTextoSuave)),
                     ],
                   ),
                 ),
@@ -2573,7 +3522,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                               color: colorAzul,
                             ),
                             pw.SizedBox(width: 8),
-                            pw.Text('Resumen generado con inteligencia artificial',
+                            pw.Text(
+                                'Resumen generado con inteligencia artificial',
                                 style: pw.TextStyle(
                                     fontSize: 11,
                                     fontWeight: pw.FontWeight.bold,
@@ -2596,9 +3546,7 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                   ? informeIA
                                   : 'No se pudo generar el informe automático. Consulta las cifras del resumen ejecutivo.',
                               style: pw.TextStyle(
-                                  fontSize: 11,
-                                  color: colorTexto,
-                                  height: 1.6),
+                                  fontSize: 11, color: colorTexto, height: 1.6),
                             ),
                           ),
                         ),
@@ -2611,9 +3559,9 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                             borderRadius: pw.BorderRadius.circular(8),
                           ),
                           child: pw.Text(
-                            'Datos base · ${context.t('stat_initial_floor')} ${datos.pisoInicial} » ${datos.cierrePeriodo} ${incluyeMesActual ? 'activas' : 'activas al cierre'} · Completadas ${datos.completadasCierre} · Pendientes ${datos.pendientesCierre} (${datos.cobertura.toStringAsFixed(1)}% de cobertura) · Nuevas ${datos.nuevasPeriodo} · Restauradas ${datos.restauradasPeriodo} · Removidas ${datos.removidasPeriodo} · Eliminadas ${datos.eliminadasPeriodo} · ${datos.crecimientoNeto >= 0 ? '+' : ''}${datos.crecimientoPorcentaje.toStringAsFixed(1)}% de crecimiento',
+                            '${context.t('stat_directory_summary')}: ${context.t('stat_initial_floor')} ${datos.pisoInicial} · ${context.t(incluyeMesActual ? 'stat_total_now' : 'stat_total_periodo')} ${datos.cierrePeriodo} · ${context.t('stat_new_addresses')} ${datos.nuevasPeriodo} · ${context.t('stat_restored')} ${datos.restauradasPeriodo} · ${context.t('stat_removed')} ${datos.removidasPeriodo} · ${context.t('stat_permanently_deleted')} ${datos.eliminadasPeriodo} · Bajas ${datos.bajasPeriodo} · ${context.t('stat_net_growth')} ${datos.crecimientoNeto} (${datos.crecimientoPorcentaje.toStringAsFixed(1)}%)\n${context.t('territory_field_progress')}: ${datos.progresoCampo.completadas} ${context.t('stat_completed').toLowerCase()} · ${datos.progresoCampo.pendientes} ${context.t('stat_pending').toLowerCase()} · ${(datos.progresoCampo.porcentaje * 100).toStringAsFixed(1)}%  |  ${context.t('territory_commercial_progress')}: ${datos.progresoComercial.completadas}/${datos.progresoComercial.total} · ${(datos.progresoComercial.porcentaje * 100).toStringAsFixed(1)}%',
                             style: pw.TextStyle(
-                                fontSize: 8, color: colorTextoSuave),
+                                fontSize: 7.5, color: colorTextoSuave),
                           ),
                         ),
                       ],
@@ -2628,10 +3576,13 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                     crossAxisAlignment: pw.CrossAxisAlignment.center,
                     children: [
-                      pw.Text('Congregación Española · Araucária Sur · Paraná, Brasil',
-                          style: pw.TextStyle(fontSize: 8, color: colorTextoSuave)),
+                      pw.Text(
+                          'Congregación Española · Araucária Sur · Paraná, Brasil',
+                          style: pw.TextStyle(
+                              fontSize: 8, color: colorTextoSuave)),
                       pw.Text('Página 3',
-                          style: pw.TextStyle(fontSize: 8, color: colorTextoSuave)),
+                          style: pw.TextStyle(
+                              fontSize: 8, color: colorTextoSuave)),
                     ],
                   ),
                 ),
@@ -2650,16 +3601,14 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
               margin: const pw.EdgeInsets.all(0),
             ),
             build: (pw.Context ctx) {
-              final totalDir = datos.porTerritorio.values
-                  .fold<int>(0, (a, b) => a + b.totalDirecciones);
-              final totalCompl = datos.porTerritorio.values
-                  .fold<int>(0, (a, b) => a + b.completadas);
-              final totalPend = datos.porTerritorio.values
-                  .fold<int>(0, (a, b) => a + b.pendientes);
-              final totalTarj = datos.porTerritorio.values
-                  .fold<int>(0, (a, b) => a + b.totalTarjetas);
-              final totalTarjCompl = datos.porTerritorio.values
-                  .fold<int>(0, (a, b) => a + b.tarjetasCompletadas);
+              final totalDir = territoriosCampo.fold<int>(
+                  0, (a, b) => a + b.value.totalDirecciones);
+              final totalCompl = territoriosCampo.fold<int>(
+                  0, (a, b) => a + b.value.completadas);
+              final totalPend = territoriosCampo.fold<int>(
+                  0, (a, b) => a + b.value.pendientes);
+              final totalTarj = territoriosCampo.fold<int>(
+                  0, (a, b) => a + b.value.totalTarjetas);
               final pctGlobal =
                   totalDir > 0 ? (totalCompl / totalDir * 100) : 0.0;
               return pw.Column(
@@ -2681,7 +3630,9 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                 fontWeight: pw.FontWeight.bold,
                                 letterSpacing: 1)),
                         pw.Text(fechaGenerado,
-                            style: pw.TextStyle(color: PdfColor.fromHex('#C8E6C9'), fontSize: 10)),
+                            style: pw.TextStyle(
+                                color: PdfColor.fromHex('#C8E6C9'),
+                                fontSize: 10)),
                       ],
                     ),
                   ),
@@ -2739,34 +3690,70 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                           ),
 
                           // Filas ordenadas de mayor a menor por volumen.
-                          ...datos.porTerritorio.entries.toList().asMap().entries.map((entry) {
+                          ...territoriosCampo.asMap().entries.map((entry) {
                             final i = entry.key;
                             final nombre = entry.value.key;
                             final d = entry.value.value;
                             final pctTer = d.cobertura;
-                            final bgColor = i.isEven ? colorGrisClaro : colorBlanco;
+                            final bgColor =
+                                i.isEven ? colorGrisClaro : colorBlanco;
                             return pw.Container(
-                              padding: const pw.EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                              padding: const pw.EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 9),
                               decoration: pw.BoxDecoration(color: bgColor),
                               child: pw.Row(
                                 children: [
-                                  pw.Expanded(flex: 9, child: pw.Text(nombre, style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: colorTexto))),
-                                  pw.Expanded(flex: 8, child: pw.Text('${d.totalDirecciones}', style: pw.TextStyle(fontSize: 10, color: colorTexto), textAlign: pw.TextAlign.center)),
-                                  pw.Expanded(flex: 9, child: pw.Text('${d.completadas}', style: pw.TextStyle(fontSize: 10, color: colorVerde, fontWeight: pw.FontWeight.bold), textAlign: pw.TextAlign.center)),
-                                  pw.Expanded(flex: 8, child: pw.Text('${d.pendientes}', style: pw.TextStyle(fontSize: 10, color: colorNaranja, fontWeight: pw.FontWeight.bold), textAlign: pw.TextAlign.center)),
-                                  pw.Expanded(flex: 7, child: pw.Text('${d.tarjetasCompletadas}/${d.totalTarjetas}', style: pw.TextStyle(fontSize: 9, color: colorTexto), textAlign: pw.TextAlign.center)),
+                                  pw.Expanded(
+                                      flex: 9,
+                                      child: pw.Text(nombre,
+                                          style: pw.TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: pw.FontWeight.bold,
+                                              color: colorTexto))),
+                                  pw.Expanded(
+                                      flex: 8,
+                                      child: pw.Text('${d.totalDirecciones}',
+                                          style: pw.TextStyle(
+                                              fontSize: 10, color: colorTexto),
+                                          textAlign: pw.TextAlign.center)),
+                                  pw.Expanded(
+                                      flex: 9,
+                                      child: pw.Text('${d.completadas}',
+                                          style: pw.TextStyle(
+                                              fontSize: 10,
+                                              color: colorVerde,
+                                              fontWeight: pw.FontWeight.bold),
+                                          textAlign: pw.TextAlign.center)),
+                                  pw.Expanded(
+                                      flex: 8,
+                                      child: pw.Text('${d.pendientes}',
+                                          style: pw.TextStyle(
+                                              fontSize: 10,
+                                              color: colorNaranja,
+                                              fontWeight: pw.FontWeight.bold),
+                                          textAlign: pw.TextAlign.center)),
+                                  pw.Expanded(
+                                      flex: 7,
+                                      child: pw.Text(
+                                          d.totalTarjetas.toString().padLeft(2, '0'),
+                                          style: pw.TextStyle(
+                                              fontSize: 9, color: colorTexto),
+                                          textAlign: pw.TextAlign.center)),
                                   pw.Expanded(
                                     flex: 5,
                                     child: pw.Container(
-                                      margin: const pw.EdgeInsets.symmetric(horizontal: 6),
-                                      padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      margin: const pw.EdgeInsets.symmetric(
+                                          horizontal: 6),
+                                      padding: const pw.EdgeInsets.symmetric(
+                                          horizontal: 6, vertical: 2),
                                       decoration: pw.BoxDecoration(
                                         color: pctTer >= 80
                                             ? PdfColor.fromHex('#E8F5E9')
                                             : pctTer >= 50
                                                 ? PdfColor.fromHex('#FFF8E1')
                                                 : PdfColor.fromHex('#FFEBEE'),
-                                        borderRadius: pw.BorderRadius.circular(10),
+                                        borderRadius:
+                                            pw.BorderRadius.circular(10),
                                       ),
                                       child: pw.Text(
                                         '${pctTer.toStringAsFixed(0)}%',
@@ -2792,22 +3779,262 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
 
                           // Totales que cierran con el resumen ejecutivo.
                           pw.Container(
-                            padding: const pw.EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            padding: const pw.EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 10),
                             decoration: pw.BoxDecoration(
                               color: PdfColor.fromHex('#E8F5E9'),
-                              border: pw.Border(top: pw.BorderSide(color: colorVerde, width: 2)),
+                              border: pw.Border(
+                                  top: pw.BorderSide(
+                                      color: colorVerde, width: 2)),
                             ),
                             child: pw.Row(
                               children: [
-                                pw.Expanded(flex: 9, child: pw.Text('TOTAL GENERAL', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: colorVerde))),
-                                pw.Expanded(flex: 8, child: pw.Text('$totalDir', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: colorVerde), textAlign: pw.TextAlign.center)),
-                                pw.Expanded(flex: 9, child: pw.Text('$totalCompl', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: colorVerde), textAlign: pw.TextAlign.center)),
-                                pw.Expanded(flex: 8, child: pw.Text('$totalPend', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: colorNaranja), textAlign: pw.TextAlign.center)),
-                                pw.Expanded(flex: 7, child: pw.Text('$totalTarjCompl/$totalTarj', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold, color: colorVerde), textAlign: pw.TextAlign.center)),
-                                pw.Expanded(flex: 5, child: pw.Text('${pctGlobal.toStringAsFixed(1)}%', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold, color: colorVerde), textAlign: pw.TextAlign.center)),
+                                pw.Expanded(
+                                    flex: 9,
+                                    child: pw.Text(
+                                        context.t('stat_pdf_total_field'),
+                                        style: pw.TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: pw.FontWeight.bold,
+                                            color: colorVerde))),
+                                pw.Expanded(
+                                    flex: 8,
+                                    child: pw.Text('$totalDir',
+                                        style: pw.TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: pw.FontWeight.bold,
+                                            color: colorVerde),
+                                        textAlign: pw.TextAlign.center)),
+                                pw.Expanded(
+                                    flex: 9,
+                                    child: pw.Text('$totalCompl',
+                                        style: pw.TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: pw.FontWeight.bold,
+                                            color: colorVerde),
+                                        textAlign: pw.TextAlign.center)),
+                                pw.Expanded(
+                                    flex: 8,
+                                    child: pw.Text('$totalPend',
+                                        style: pw.TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: pw.FontWeight.bold,
+                                            color: colorNaranja),
+                                        textAlign: pw.TextAlign.center)),
+                                pw.Expanded(
+                                    flex: 7,
+                                    child: pw.Text(totalTarj.toString().padLeft(2, '0'),
+                                        style: pw.TextStyle(
+                                            fontSize: 9,
+                                            fontWeight: pw.FontWeight.bold,
+                                            color: colorVerde),
+                                        textAlign: pw.TextAlign.center)),
+                                pw.Expanded(
+                                    flex: 5,
+                                    child: pw.Text(
+                                        '${pctGlobal.toStringAsFixed(1)}%',
+                                        style: pw.TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: pw.FontWeight.bold,
+                                            color: colorVerde),
+                                        textAlign: pw.TextAlign.center)),
                               ],
                             ),
                           ),
+                          pw.SizedBox(height: 8),
+                          pw.Container(
+                            padding: const pw.EdgeInsets.all(9),
+                            decoration: pw.BoxDecoration(
+                              color: PdfColor.fromHex('#F1F8E9'),
+                              borderRadius: pw.BorderRadius.circular(8),
+                              border: pw.Border.all(color: colorGrisMedio),
+                            ),
+                            child: pw.Column(
+                              crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+                              children: [
+                                pw.Text(
+                                  datos.estadoCicloColectivo.estado ==
+                                          'cerrando'
+                                      ? context
+                                          .t('stat_collective_reset_running')
+                                       : datos.estadoCicloColectivo.reiniciado
+                                           ? (_ultimoCierreColectivo(datos) != null
+                                               ? _lineaCicloColectivo(
+                                                   datos,
+                                                   _ultimoCierreColectivo(datos)!)
+                                               : context.t(
+                                                   'stat_collective_reset_done',
+                                                   args: [
+                                                     _fechaS13(datos
+                                                         .estadoCicloColectivo
+                                                         .cierre)
+                                                   ]))
+                                          : context.t(
+                                              'stat_collective_reset_pending',
+                                              args: [
+                                                '${datos.progresoCampo.pendientes}'
+                                              ],
+                                            ),
+                                  style: pw.TextStyle(
+                                    fontSize: 8,
+                                    fontWeight: pw.FontWeight.bold,
+                                    color: colorVerde,
+                                  ),
+                                ),
+                                if (territorioComercial != null) ...[
+                                  pw.SizedBox(height: 5),
+                                  _pdfProgresoActual(
+                                    titulo: context
+                                        .t('territory_commercial_progress'),
+                                    progreso: datos.progresoComercial,
+                                    color: colorAzul,
+                                    colorFondo: colorGrisMedio,
+                                    colorTexto: colorTexto,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          pw.SizedBox(height: 8),
+                          pw.Text(
+                            context.t('stat_s13_title'),
+                            style: pw.TextStyle(
+                              fontSize: 11,
+                              fontWeight: pw.FontWeight.bold,
+                              color: colorVerde,
+                            ),
+                          ),
+                          pw.SizedBox(height: 7),
+                          pw.Text(
+                            context.t('stat_cycle_history'),
+                            style: pw.TextStyle(
+                              fontSize: 7.5,
+                              color: colorTextoSuave,
+                            ),
+                          ),
+                          pw.SizedBox(height: 4),
+                          pw.Container(
+                            padding: const pw.EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 7),
+                            decoration: pw.BoxDecoration(color: colorVerde),
+                            child: pw.Row(
+                              children: [
+                                pw.Expanded(
+                                  flex: 8,
+                                  child: pw.Text(
+                                    context.t('stat_pdf_col_territory'),
+                                    textAlign: pw.TextAlign.center,
+                                    style: pw.TextStyle(
+                                      color: colorBlanco,
+                                      fontSize: 7,
+                                      fontWeight: pw.FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                pw.Expanded(
+                                  flex: 7,
+                                  child: pw.Text(
+                                    context.t('stat_s13_start'),
+                                    textAlign: pw.TextAlign.center,
+                                    style: pw.TextStyle(
+                                      color: colorBlanco,
+                                      fontSize: 7,
+                                      fontWeight: pw.FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                pw.Expanded(
+                                  flex: 7,
+                                  child: pw.Text(
+                                    'CIERRE',
+                                    textAlign: pw.TextAlign.center,
+                                    style: pw.TextStyle(
+                                      color: colorBlanco,
+                                      fontSize: 7,
+                                      fontWeight: pw.FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                pw.Expanded(
+                                  flex: 10,
+                                  child: pw.Text(
+                                    context.t('stat_s13_duration'),
+                                    textAlign: pw.TextAlign.center,
+                                    style: pw.TextStyle(
+                                      color: colorBlanco,
+                                      fontSize: 7,
+                                      fontWeight: pw.FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ...frecuenciaFilas
+                              .take(ciclosEnPaginaDetalle)
+                              .toList()
+                              .asMap()
+                              .entries
+                              .map((entry) => _pdfFilaCiclo(
+                                entry.value,
+                                entry.key,
+                                colorGrisClaro,
+                                colorBlanco,
+                                colorTexto,
+                                colorNaranja,
+                              )),
+                           pw.SizedBox(height: 5),
+                          pw.Text(
+                            'CIERRES COLECTIVOS DE TERRITORIOS DEL PERÍODO',
+                            style: pw.TextStyle(
+                              fontSize: 8,
+                              fontWeight: pw.FontWeight.bold,
+                              color: colorVerde,
+                            ),
+                          ),
+                          if (_cierresColectivos(datos).isEmpty)
+                            pw.Text(
+                              '/',
+                              style: pw.TextStyle(
+                                fontSize: 7,
+                                color: colorTextoSuave,
+                              ),
+                            )
+                          else
+                            ..._cierresColectivos(datos)
+                                .take(ciclosColectivosEnDetalle)
+                                .map((ciclo) => pw.Padding(
+                                      padding: const pw.EdgeInsets.only(top: 2),
+                                      child: pw.Text(
+                                        _lineaCicloColectivo(datos, ciclo),
+                                        style: pw.TextStyle(
+                                          fontSize: 7,
+                                          color: colorTexto,
+                                        ),
+                                      ),
+                                    )),
+                          if (ciclosColectivosContinuacion.isNotEmpty) ...[
+                            pw.SizedBox(height: 2),
+                            pw.Text(
+                              context.t('stat_cycle_history_continuation'),
+                              style: pw.TextStyle(
+                                fontSize: 7,
+                                color: colorTextoSuave,
+                                fontWeight: pw.FontWeight.bold,
+                              ),
+                            ),
+                          ],
+                          if (ciclosContinuacion.isNotEmpty) ...[
+                            pw.SizedBox(height: 3),
+                            pw.Text(
+                              context.t('stat_cycle_history_continuation'),
+                              style: pw.TextStyle(
+                                fontSize: 7,
+                                color: colorTextoSuave,
+                                fontWeight: pw.FontWeight.bold,
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -2822,10 +4049,13 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                       mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                       crossAxisAlignment: pw.CrossAxisAlignment.center,
                       children: [
-                        pw.Text('Congregación Española · Araucária Sur · Paraná, Brasil',
-                            style: pw.TextStyle(fontSize: 8, color: colorTextoSuave)),
+                        pw.Text(
+                            'Congregación Española · Araucária Sur · Paraná, Brasil',
+                            style: pw.TextStyle(
+                                fontSize: 8, color: colorTextoSuave)),
                         pw.Text('Página 4',
-                            style: pw.TextStyle(fontSize: 8, color: colorTextoSuave)),
+                            style: pw.TextStyle(
+                                fontSize: 8, color: colorTextoSuave)),
                       ],
                     ),
                   ),
@@ -2836,9 +4066,319 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         );
       }
 
+      if (datos.porTerritorio.isNotEmpty && ciclosContinuacion.isNotEmpty) {
+        for (var pagina = 0; pagina < paginasContinuacion; pagina++) {
+          final inicio = pagina * ciclosPorPagina;
+          final filas =
+              ciclosContinuacion.skip(inicio).take(ciclosPorPagina).toList();
+          pdf.addPage(
+            pw.Page(
+              pageTheme: pw.PageTheme(
+                pageFormat: PdfPageFormat.a4,
+                margin: const pw.EdgeInsets.all(0),
+              ),
+              build: (pw.Context ctx) => pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+                children: [
+                  pw.Container(
+                    height: 56,
+                    color: colorVerde,
+                    padding: const pw.EdgeInsets.symmetric(horizontal: 40),
+                    child: pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Expanded(
+                          child: pw.Text(
+                            context.t('stat_s13_title'),
+                            style: pw.TextStyle(
+                              color: colorBlanco,
+                              fontSize: 10,
+                              fontWeight: pw.FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        pw.Text(
+                          fechaGenerado,
+                          style: pw.TextStyle(
+                            color: PdfColor.fromHex('#C8E6C9'),
+                            fontSize: 9,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  pw.Expanded(
+                    child: pw.Padding(
+                      padding: const pw.EdgeInsets.all(32),
+                      child: pw.Column(
+                        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+                        children: [
+                          pw.Text(
+                            context.t('stat_cycle_history'),
+                            style: pw.TextStyle(
+                              fontSize: 9,
+                              color: colorTextoSuave,
+                            ),
+                          ),
+                          pw.SizedBox(height: 8),
+                          _pdfCabeceraCiclo(colorVerde, colorBlanco),
+                          ...filas.asMap().entries.map((entry) => _pdfFilaCiclo(
+                                entry.value,
+                                entry.key,
+                                colorGrisClaro,
+                                colorBlanco,
+                                colorTexto,
+                                colorNaranja,
+                              )),
+                           pw.SizedBox(height: 8),
+                        ],
+                      ),
+                    ),
+                  ),
+                  pw.Container(
+                    height: 36,
+                    color: PdfColor.fromHex('#F9FBE7'),
+                    padding: const pw.EdgeInsets.symmetric(horizontal: 40),
+                    child: pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Text(
+                          'Congregación Española · Araucária Sur · Paraná, Brasil',
+                          style: pw.TextStyle(
+                            fontSize: 8,
+                            color: colorTextoSuave,
+                          ),
+                        ),
+                        pw.Text(
+                          'Página ${5 + pagina}',
+                          style: pw.TextStyle(
+                            fontSize: 8,
+                            color: colorTextoSuave,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+      }
+
+      if (ciclosColectivosContinuacion.isNotEmpty) {
+        for (var pagina = 0; pagina < paginasCiclosColectivos; pagina++) {
+          final inicio = pagina * ciclosColectivosPorPagina;
+          final ciclos = ciclosColectivosContinuacion
+              .skip(inicio)
+              .take(ciclosColectivosPorPagina)
+              .toList();
+          pdf.addPage(
+            pw.Page(
+              pageTheme: pw.PageTheme(
+                pageFormat: PdfPageFormat.a4,
+                margin: const pw.EdgeInsets.all(0),
+              ),
+              build: (pw.Context ctx) => pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+                children: [
+                  pw.Container(
+                    height: 56,
+                    color: colorVerde,
+                    padding: const pw.EdgeInsets.symmetric(horizontal: 40),
+                    child: pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Expanded(
+                          child: pw.Text(
+                            'CIERRES COLECTIVOS DE TERRITORIOS DEL PERÍODO',
+                            style: pw.TextStyle(
+                              color: colorBlanco,
+                              fontSize: 10,
+                              fontWeight: pw.FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        pw.Text(
+                          fechaGenerado,
+                          style: pw.TextStyle(
+                            color: PdfColor.fromHex('#C8E6C9'),
+                            fontSize: 9,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  pw.Expanded(
+                    child: pw.Padding(
+                      padding: const pw.EdgeInsets.all(32),
+                      child: pw.Column(
+                        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+                        children: [
+                          pw.Container(
+                            padding: const pw.EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 6,
+                            ),
+                            color: colorVerde,
+                            child: pw.Row(
+                              children: [
+                                pw.Expanded(
+                                  flex: 5,
+                                  child: pw.Text(
+                                    context.t('stat_s13_start'),
+                                    style: pw.TextStyle(
+                                      color: colorBlanco,
+                                      fontSize: 7,
+                                      fontWeight: pw.FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                pw.Expanded(
+                                  flex: 5,
+                                  child: pw.Text(
+                                    'CIERRE',
+                                    style: pw.TextStyle(
+                                      color: colorBlanco,
+                                      fontSize: 7,
+                                      fontWeight: pw.FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                pw.Expanded(
+                                  flex: 8,
+                                  child: pw.Text(
+                                    context.t('stat_collective_state'),
+                                    style: pw.TextStyle(
+                                      color: colorBlanco,
+                                      fontSize: 7,
+                                      fontWeight: pw.FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                pw.Expanded(
+                                  flex: 5,
+                                  child: pw.Text(
+                                    context.t('stat_collective_addresses'),
+                                    textAlign: pw.TextAlign.right,
+                                    style: pw.TextStyle(
+                                      color: colorBlanco,
+                                      fontSize: 7,
+                                      fontWeight: pw.FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ...ciclos.map((ciclo) => pw.Container(
+                                padding: const pw.EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 8,
+                                ),
+                                decoration: pw.BoxDecoration(
+                                  color: ciclos.indexOf(ciclo).isEven
+                                      ? colorGrisClaro
+                                      : colorBlanco,
+                                  border: pw.Border(
+                                    bottom: pw.BorderSide(
+                                      color: colorGrisMedio,
+                                      width: 0.5,
+                                    ),
+                                  ),
+                                ),
+                                child: pw.Row(
+                                  children: [
+                                    pw.Expanded(
+                                      flex: 5,
+                                      child: pw.Text(
+                                        _fechaS13(ciclo.inicio),
+                                        style: pw.TextStyle(
+                                          fontSize: 8,
+                                          color: colorTexto,
+                                        ),
+                                      ),
+                                    ),
+                                    pw.Expanded(
+                                      flex: 5,
+                                      child: pw.Text(
+                                        _fechaS13(ciclo.cierre),
+                                        style: pw.TextStyle(
+                                          fontSize: 8,
+                                          color: colorTexto,
+                                        ),
+                                      ),
+                                    ),
+                                    pw.Expanded(
+                                      flex: 8,
+                                      child: pw.Text(
+                                        _estadoCicloColectivoTexto(
+                                          context,
+                                          ciclo.estado,
+                                        ),
+                                        style: pw.TextStyle(
+                                          fontSize: 8,
+                                          color: colorTexto,
+                                          fontWeight: pw.FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                    pw.Expanded(
+                                      flex: 5,
+                                      child: pw.Text(
+                                        ciclo.totalDirecciones > 0
+                                            ? '${ciclo.completadas}/${ciclo.totalDirecciones}'
+                                            : '/',
+                                        textAlign: pw.TextAlign.right,
+                                        style: pw.TextStyle(
+                                          fontSize: 8,
+                                          color: colorTexto,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )),
+                        ],
+                      ),
+                    ),
+                  ),
+                  pw.Container(
+                    height: 36,
+                    color: PdfColor.fromHex('#F9FBE7'),
+                    padding: const pw.EdgeInsets.symmetric(horizontal: 40),
+                    child: pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Text(
+                          'Congregación Española · Araucária Sur · Paraná, Brasil',
+                          style: pw.TextStyle(
+                            fontSize: 8,
+                            color: colorTextoSuave,
+                          ),
+                        ),
+                        pw.Text(
+                          'Página ${5 + paginasContinuacion + pagina}',
+                          style: pw.TextStyle(
+                            fontSize: 8,
+                            color: colorTextoSuave,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+      }
+
       // ── PÁGINA 5: CAMPAÑAS DEL PERÍODO ───────────────────
       if (campanasPeriodo.isNotEmpty) {
-        final paginaCampanas = datos.porTerritorio.isNotEmpty ? 5 : 4;
+        final paginaCampanas = datos.porTerritorio.isNotEmpty
+            ? 5 + paginasContinuacion + paginasCiclosColectivos
+            : 4;
         pdf.addPage(
           pw.Page(
             pageTheme: pw.PageTheme(
@@ -2894,11 +4434,13 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                 pw.SizedBox(height: 12),
                                 for (final c in campanasPeriodo)
                                   pw.Container(
-                                    margin: const pw.EdgeInsets.only(bottom: 14),
+                                    margin:
+                                        const pw.EdgeInsets.only(bottom: 14),
                                     padding: const pw.EdgeInsets.all(16),
                                     decoration: pw.BoxDecoration(
                                       color: colorBlanco,
-                                      borderRadius: pw.BorderRadius.circular(10),
+                                      borderRadius:
+                                          pw.BorderRadius.circular(10),
                                       border:
                                           pw.Border.all(color: colorGrisMedio),
                                     ),
@@ -2925,10 +4467,12 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                                       vertical: 3),
                                               decoration: pw.BoxDecoration(
                                                 color: c.activa
-                                                    ? PdfColor.fromHex('#E8F5E9')
+                                                    ? PdfColor.fromHex(
+                                                        '#E8F5E9')
                                                     : colorGrisClaro,
                                                 borderRadius:
-                                                    pw.BorderRadius.circular(10),
+                                                    pw.BorderRadius.circular(
+                                                        10),
                                               ),
                                               child: pw.Text(
                                                   c.activa
@@ -2960,7 +4504,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                                     horizontal: 10,
                                                     vertical: 8),
                                             decoration: pw.BoxDecoration(
-                                              color: PdfColor.fromHex('#FFF8E1'),
+                                              color:
+                                                  PdfColor.fromHex('#FFF8E1'),
                                               borderRadius:
                                                   pw.BorderRadius.circular(6),
                                               border: pw.Border.all(
@@ -2993,8 +4538,8 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
                                           ),
                                           pw.SizedBox(height: 4),
                                           pw.Row(
-                                            mainAxisAlignment:
-                                                pw.MainAxisAlignment.spaceBetween,
+                                            mainAxisAlignment: pw
+                                                .MainAxisAlignment.spaceBetween,
                                             children: [
                                               pw.Text(
                                                   '${c.completadas} de ${c.totalDirecciones} con ${c.etiqueta} · ${c.pendientes} ${context.t('stat_campana_pendientes')}',
@@ -3051,14 +4596,16 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
       // Compartir/imprimir
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => pdf.save(),
-        name: 'estadisticas_araucaria_${fechaGenerado.replaceAll('/', '-')}.pdf',
+        name:
+            'estadisticas_araucaria_${fechaGenerado.replaceAll('/', '-')}.pdf',
       );
-
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).clearSnackBars();
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error generando PDF: $e'), backgroundColor: Colors.red),
+          SnackBar(
+              content: Text('Error generando PDF: $e'),
+              backgroundColor: Colors.red),
         );
       }
     }
@@ -3076,11 +4623,276 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         child: pw.Column(
           crossAxisAlignment: pw.CrossAxisAlignment.start,
           children: [
-            pw.Text(value, style: pw.TextStyle(color: fg, fontSize: 22, fontWeight: pw.FontWeight.bold)),
+            pw.Text(value,
+                style: pw.TextStyle(
+                    color: fg, fontSize: 22, fontWeight: pw.FontWeight.bold)),
             pw.SizedBox(height: 4),
-            pw.Text(label, style: pw.TextStyle(color: PdfColor(fg.red, fg.green, fg.blue, 0.8), fontSize: 9)),
+            pw.Text(label,
+                style: pw.TextStyle(
+                    color: PdfColor(fg.red, fg.green, fg.blue, 0.8),
+                    fontSize: 9)),
           ],
         ),
+      ),
+    );
+  }
+
+  pw.Widget _pdfProgresoActual({
+    required String titulo,
+    required ResumenProgreso progreso,
+    required PdfColor color,
+    required PdfColor colorFondo,
+    required PdfColor colorTexto,
+  }) {
+    return pw.Column(
+      crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+      children: [
+        pw.Row(
+          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+          children: [
+            pw.Expanded(
+              child: pw.Text(
+                titulo,
+                style: pw.TextStyle(fontSize: 8, color: colorTexto),
+              ),
+            ),
+            pw.Text(
+              '${progreso.completadas}/${progreso.total} '
+              '(${(progreso.porcentaje * 100).toStringAsFixed(1)}%)',
+              style: pw.TextStyle(
+                fontSize: 8,
+                fontWeight: pw.FontWeight.bold,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+        pw.SizedBox(height: 3),
+        pw.ClipRRect(
+          horizontalRadius: 3,
+          verticalRadius: 3,
+          child: pw.LinearProgressIndicator(
+            value: progreso.porcentaje,
+            backgroundColor: colorFondo,
+            valueColor: color,
+            minHeight: 5,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// «Ciclo actual» de la página 1: mismas columnas que la tabla de
+  /// frecuencia, pero con el ciclo en proceso de cada territorio.
+  pw.Widget _pdfCicloActualCard(
+    _DatosEstadisticas datos, {
+    required PdfColor colorVerde,
+    required PdfColor colorAzul,
+    required PdfColor colorTexto,
+    required PdfColor colorTextoSuave,
+    required PdfColor colorGrisMedio,
+  }) {
+    final ahora = DateTime.now();
+    final campo =
+        datos.porTerritorio.entries.where((e) => !e.value.esComercial).toList();
+    final hayComercial = datos.porTerritorio.values.any((d) => d.esComercial);
+
+    pw.Widget celda(String texto, int flex,
+            {bool negrita = false,
+            PdfColor? color,
+            pw.TextAlign align = pw.TextAlign.center}) =>
+        pw.Expanded(
+          flex: flex,
+          child: pw.Text(
+            texto,
+            maxLines: 1,
+            textAlign: align,
+            style: pw.TextStyle(
+              fontSize: 8,
+              fontWeight: negrita ? pw.FontWeight.bold : pw.FontWeight.normal,
+              color: color ?? colorTexto,
+            ),
+          ),
+        );
+
+    final filas = <pw.Widget>[];
+    for (var i = 0; i < campo.length; i++) {
+      final ciclo =
+          _cicloActualDe(campo[i].value, datos.estadoCicloColectivo);
+      String inicio = '-', cierre = '-', duracion = '-';
+      var enCurso = false;
+      if (ciclo.iniciado) {
+        inicio = _fechaS13(ciclo.inicio);
+        if (ciclo.completo && ciclo.cierre != null) {
+          cierre = _fechaS13(ciclo.cierre);
+          duracion = ciclo.inicio == null
+              ? '/'
+              : context.t('stat_s13_days', args: [
+                  '${ciclo.cierre!.difference(ciclo.inicio!).inDays}'
+                ]);
+        } else {
+          enCurso = true;
+          cierre = context.t('stat_s13_in_progress');
+          final dias = ciclo.inicio == null
+              ? null
+              : ahora.difference(ciclo.inicio!).inDays;
+          duracion = dias == null
+              ? cierre
+              : '$cierre · ${context.t('stat_s13_days', args: [
+                      '${dias < 0 ? 0 : dias}'
+                    ])}';
+        }
+      }
+      filas.add(
+        pw.Container(
+          padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          color: i.isEven ? PdfColor.fromHex('#F5F5F5') : PdfColors.white,
+          child: pw.Row(
+            children: [
+              celda(campo[i].key, 8, negrita: true, align: pw.TextAlign.left),
+              celda(inicio, 7),
+              celda(cierre, 7),
+              celda(duracion, 10,
+                  color: enCurso ? colorVerde : colorTexto,
+                  negrita: enCurso),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return pw.Column(
+      crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+      mainAxisSize: pw.MainAxisSize.min,
+      children: [
+        pw.Text(
+          'CICLO ACTUAL',
+          style: pw.TextStyle(
+            fontSize: 11,
+            fontWeight: pw.FontWeight.bold,
+            color: colorTextoSuave,
+            letterSpacing: 1.5,
+          ),
+        ),
+        pw.SizedBox(height: 8),
+        _pdfCabeceraCiclo(colorVerde, PdfColors.white),
+        ...filas,
+        if (hayComercial) ...[
+          pw.SizedBox(height: 8),
+          _pdfProgresoActual(
+            titulo: context.t('territory_commercial_progress'),
+            progreso: datos.progresoComercial,
+            color: colorAzul,
+            colorFondo: colorGrisMedio,
+            colorTexto: colorTexto,
+          ),
+        ],
+      ],
+    );
+  }
+
+  pw.Widget _pdfCabeceraCiclo(PdfColor fondo, PdfColor texto) {
+    return pw.Container(
+      padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+      decoration: pw.BoxDecoration(color: fondo),
+      child: pw.Row(
+        children: [
+          for (final (label, flex) in [
+            (context.t('stat_pdf_col_territory'), 8),
+            (context.t('stat_s13_start'), 7),
+            ('CIERRE', 7),
+            (context.t('stat_s13_duration'), 10),
+          ])
+            pw.Expanded(
+              flex: flex,
+              child: pw.Text(
+                label,
+                textAlign: pw.TextAlign.center,
+                style: pw.TextStyle(
+                  color: texto,
+                  fontSize: 7,
+                  fontWeight: pw.FontWeight.bold,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  pw.Widget _pdfFilaCiclo(
+    _CicloS13Informe fila,
+    int indice,
+    PdfColor fondoAlterno,
+    PdfColor fondo,
+    PdfColor colorTexto,
+    PdfColor colorEnCurso,
+  ) {
+    final ciclo = fila.ciclo;
+    return pw.Container(
+      padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      color: indice.isEven ? fondoAlterno : fondo,
+      child: pw.Row(
+        children: [
+          pw.Expanded(
+            flex: 8,
+            child: pw.Text(
+              fila.territorio,
+              maxLines: 1,
+              style: pw.TextStyle(
+                fontSize: 8,
+                fontWeight: pw.FontWeight.bold,
+                color: colorTexto,
+              ),
+            ),
+          ),
+          pw.Expanded(
+            flex: 7,
+            child: pw.Text(
+              _fechaS13(ciclo?.inicio, aproximada: fila.aproximado),
+              textAlign: pw.TextAlign.center,
+              style: pw.TextStyle(fontSize: 8, color: colorTexto),
+            ),
+          ),
+          pw.Expanded(
+            flex: 7,
+            child: pw.Text(
+              _fechaS13(ciclo?.cierre),
+              textAlign: pw.TextAlign.center,
+              style: pw.TextStyle(fontSize: 8, color: colorTexto),
+            ),
+          ),
+          pw.Expanded(
+            flex: 10,
+            child: pw.Column(
+              children: [
+                pw.Text(
+                  ciclo == null
+                      ? '/'
+                      : _tiempoCicloS13(ciclo, aproximado: fila.aproximado),
+                  textAlign: pw.TextAlign.center,
+                  style: pw.TextStyle(
+                    fontSize: 7.5,
+                    color: ciclo?.enCurso == true ? colorEnCurso : colorTexto,
+                    fontWeight: ciclo?.enCurso == true
+                        ? pw.FontWeight.bold
+                        : pw.FontWeight.normal,
+                  ),
+                ),
+                if (fila.esperaColectiva)
+                  pw.Text(
+                    context.t('stat_s13_waiting_collective'),
+                    textAlign: pw.TextAlign.center,
+                    style: pw.TextStyle(
+                      fontSize: 6,
+                      color: colorEnCurso,
+                      fontWeight: pw.FontWeight.bold,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -3097,9 +4909,15 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         child: pw.Column(
           crossAxisAlignment: pw.CrossAxisAlignment.start,
           children: [
-            pw.Text(value, style: pw.TextStyle(color: color, fontSize: 18, fontWeight: pw.FontWeight.bold)),
+            pw.Text(value,
+                style: pw.TextStyle(
+                    color: color,
+                    fontSize: 18,
+                    fontWeight: pw.FontWeight.bold)),
             pw.SizedBox(height: 3),
-            pw.Text(label, style: pw.TextStyle(color: PdfColor.fromHex('#757575'), fontSize: 9)),
+            pw.Text(label,
+                style: pw.TextStyle(
+                    color: PdfColor.fromHex('#757575'), fontSize: 9)),
           ],
         ),
       ),
@@ -3120,13 +4938,27 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
         ),
         pw.SizedBox(width: 5),
         pw.Text(label,
-            style: pw.TextStyle(fontSize: 10, color: PdfColor.fromHex('#757575'))),
+            style:
+                pw.TextStyle(fontSize: 10, color: PdfColor.fromHex('#757575'))),
       ],
     );
   }
 
   String _mesCorto(int mes) {
-    const meses = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+    const meses = [
+      'Ene',
+      'Feb',
+      'Mar',
+      'Abr',
+      'May',
+      'Jun',
+      'Jul',
+      'Ago',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dic'
+    ];
     return meses[(mes - 1).clamp(0, 11)];
   }
 
@@ -3143,21 +4975,17 @@ class _EstadisticasTabState extends State<EstadisticasTab> {
 // ─────────────────────────────────────────────────────────
 
 class _DatosEstadisticas {
-  final int totalActivas;
-
-  /// Total de direcciones al CIERRE del período. Si el período incluye el mes
-  /// actual coincide con [totalActivas]; si es un mes cerrado, es el
-  /// directorio al terminar ese mes (no el de hoy).
+  /// Inventario completo del directorio al cierre; no es un contador de
+  /// progreso de campo.
   final int cierrePeriodo;
-  final int pisoInicial;
 
-  /// Direcciones completadas al cierre del período: predicadas alguna vez y
-  /// todavía en el directorio. Es la base de la cobertura, no las predicadas
-  /// solo dentro de los meses mostrados (eso hacía ver 5% cuando el trabajo
-  /// acumulado era del 77%).
-  final int completadasCierre;
+  /// Direcciones activas contadas hoy en el directorio (referencia para
+  /// comprobar que el cierre calculado cuadra con la realidad).
+  final int totalActivasReal;
+  final int pisoInicial;
   final int totalRemovidas;
   final int totalTerritorios;
+  final int totalTerritoriosCampo;
   final Map<String, int> predicadasPorMes;
 
   /// Mapas por mes del RANGO EXTENDIDO (desde el arranque del período hasta
@@ -3174,6 +5002,10 @@ class _DatosEstadisticas {
   final int eliminadasPeriodo;
   final List<String> meses;
   final Map<String, _DatosTerritorio> porTerritorio;
+  final ResumenProgreso progresoCampo;
+  final ResumenProgreso progresoComercial;
+  final EstadoCicloColectivo estadoCicloColectivo;
+  final List<CicloColectivoTerritorio> ciclosColectivosPeriodo;
 
   // Estadísticas de campañas.
   final List<_DatosCampana> campanas;
@@ -3184,15 +5016,8 @@ class _DatosEstadisticas {
   /// construcción, sin depender de fotos guardadas que se desactualizan.
   int get crecimientoNeto => cierrePeriodo - pisoInicial;
 
-  /// Direcciones del cierre que aún no fueron predicadas.
-  int get pendientesCierre =>
-      (cierrePeriodo - completadasCierre).clamp(0, cierrePeriodo).toInt();
-
-  /// Cobertura del período: completadas sobre el total de direcciones.
-  double get cobertura {
-    if (cierrePeriodo <= 0) return 0;
-    return (completadasCierre / cierrePeriodo * 100).clamp(0, 100);
-  }
+  /// Bajas del período: removidas + eliminadas de forma definitiva.
+  int get bajasPeriodo => removidasPeriodo + eliminadasPeriodo;
 
   /// Tasa de crecimiento en porcentaje relativa al piso inicial.
   double get crecimientoPorcentaje {
@@ -3201,15 +5026,19 @@ class _DatosEstadisticas {
   }
 
   _DatosEstadisticas({
-    required this.totalActivas,
     required this.cierrePeriodo,
+    required this.totalActivasReal,
     required this.pisoInicial,
-    required this.completadasCierre,
     required this.totalRemovidas,
     required this.totalTerritorios,
+    required this.totalTerritoriosCampo,
     required this.predicadasPorMes,
     required this.meses,
     required this.porTerritorio,
+    required this.progresoCampo,
+    required this.progresoComercial,
+    required this.estadoCicloColectivo,
+    required this.ciclosColectivosPeriodo,
     required this.nuevasPeriodo,
     required this.removidasPeriodo,
     required this.restauradasPeriodo,
@@ -3260,6 +5089,10 @@ class _DatosTerritorio {
   final int removidas;
   final int totalTarjetas;
   final int tarjetasCompletadas;
+  final _CicloTrabajo cicloTrabajo;
+  final bool esComercial;
+  final List<CicloS13Territorio> ciclosS13;
+  final DateTime? primeraPredicacion;
 
   int get pendientes =>
       (totalDirecciones - completadas).clamp(0, totalDirecciones).toInt();
@@ -3272,5 +5105,52 @@ class _DatosTerritorio {
     required this.removidas,
     required this.totalTarjetas,
     required this.tarjetasCompletadas,
+    required this.cicloTrabajo,
+    required this.esComercial,
+    required this.ciclosS13,
+    this.primeraPredicacion,
+  });
+}
+
+class _CicloTrabajo {
+  final DateTime? inicio;
+  final DateTime? cierre;
+  final bool inicioVerificado;
+  final bool enCurso;
+
+  const _CicloTrabajo({
+    required this.inicio,
+    required this.cierre,
+    required this.inicioVerificado,
+    required this.enCurso,
+  });
+}
+
+/// Ciclo de trabajo vigente de un territorio (ver `_cicloActualDe`).
+class _CicloActualTerritorio {
+  final DateTime? inicio;
+  final DateTime? cierre;
+  final bool completo;
+  final bool iniciado;
+
+  const _CicloActualTerritorio({
+    required this.inicio,
+    required this.cierre,
+    required this.completo,
+    required this.iniciado,
+  });
+}
+
+class _CicloS13Informe {
+  final String territorio;
+  final CicloS13Territorio? ciclo;
+  final bool aproximado;
+  final bool esperaColectiva;
+
+  const _CicloS13Informe(
+    this.territorio,
+    this.ciclo, {
+    this.aproximado = false,
+    this.esperaColectiva = false,
   });
 }
